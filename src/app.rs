@@ -3,7 +3,8 @@ use crate::config::{
 };
 use crate::directives::{
     apply_changes_with_undo, build_preview, execute_directives, format_file_block, parse_changes,
-    parse_directives, parse_line_range, undo_snapshot, ChangePreview, CodeChange, UndoSnapshot,
+    parse_directives, parse_line_range, undo_snapshot, ChangePreview, CodeChange, Directive,
+    UndoSnapshot,
 };
 use crate::history::Conversation;
 use crate::ollama::{
@@ -580,6 +581,14 @@ impl PromptBuilderApp {
             return;
         }
 
+        if !self.config.auto_fetch {
+            self.status = format!(
+                "LLM requested {} file/list item(s) — click Fulfill & Send or Fulfill & Copy in transcript",
+                directives.len()
+            );
+            return;
+        }
+
         if self.auto_fetch_count >= MAX_AUTO_FETCH_ROUNDS {
             self.status = format!("Stopped after {MAX_AUTO_FETCH_ROUNDS} auto-fetch rounds.");
             return;
@@ -1137,7 +1146,14 @@ impl eframe::App for PromptBuilderApp {
                                 .width(85.0)
                                 .selected_text(pred_label)
                                 .show_ui(ui, |ui| {
-                                    for opt in [None, Some(512), Some(1024), Some(2048), Some(4096), Some(8192)] {
+                                    for opt in [
+                                        None,
+                                        Some(512),
+                                        Some(1024),
+                                        Some(2048),
+                                        Some(4096),
+                                        Some(8192),
+                                    ] {
                                         let lbl = match opt {
                                             None => "Default".to_string(),
                                             Some(n) => format!("{n}"),
@@ -1411,25 +1427,42 @@ impl eframe::App for PromptBuilderApp {
                     });
                 });
 
-                ui.label(
-                    egui::RichText::new(format!(
-                        "Outgoing: ~{}t  |  Chat: ~{}t",
-                        self.estimate_outgoing_tokens(),
-                        self.estimate_chat_tokens()
-                    ))
-                    .small()
-                    .weak(),
-                );
+                // Token counts + Auto-fetch toggle
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "Outgoing: ~{}t  |  Chat: ~{}t",
+                            self.estimate_outgoing_tokens(),
+                            self.estimate_chat_tokens()
+                        ))
+                        .small()
+                        .weak(),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .checkbox(&mut self.config.auto_fetch, "Auto-fetch")
+                            .on_hover_text(
+                                "Automatically fulfill <file> / <list> requests and send back to Ollama; uncheck to approve manually",
+                            )
+                            .changed()
+                        {
+                            self.config.save();
+                        }
+                    });
+                });
             });
 
         // Right Column: Conversation Transcript
         let mut open_apply_preview: Option<Vec<CodeChange>> = None;
         let mut pending_save_as: Option<(String, String)> = None;
+        let mut pending_fulfill_send: Option<Vec<Directive>> = None;
+        let mut pending_fulfill_copy: Option<Vec<Directive>> = None;
         let mut delete_msg_idx: Option<usize> = None;
         let mut rewind_msg_idx: Option<usize> = None;
         let msg_count = self.active_conv().messages.len();
         let dark_mode = self.config.dark_mode;
         let is_streaming = self.is_streaming;
+        let has_model = !self.config.selected_model.is_empty();
 
         egui::CentralPanel::default().show(ctx, |ui| {
             ui.strong("Transcript");
@@ -1472,6 +1505,38 @@ impl eframe::App for PromptBuilderApp {
                             }
 
                             if msg.role == "assistant" {
+                                let directives = parse_directives(&msg.content);
+                                if !directives.is_empty() {
+                                    if ui
+                                        .add_enabled(
+                                            !is_streaming && has_model,
+                                            egui::Button::new(format!(
+                                                "Fulfill & Send ({})",
+                                                directives.len()
+                                            ))
+                                            .small(),
+                                        )
+                                        .on_hover_text(
+                                            "Read requested files/dirs and send back to Ollama",
+                                        )
+                                        .clicked()
+                                    {
+                                        pending_fulfill_send = Some(directives.clone());
+                                    }
+                                    if ui
+                                        .small_button(format!(
+                                            "Fulfill & Copy ({})",
+                                            directives.len()
+                                        ))
+                                        .on_hover_text(
+                                            "Read requested files/dirs and copy to clipboard",
+                                        )
+                                        .clicked()
+                                    {
+                                        pending_fulfill_copy = Some(directives);
+                                    }
+                                }
+
                                 let changes = parse_changes(&msg.content);
                                 if !changes.is_empty() {
                                     if ui
@@ -1565,6 +1630,34 @@ impl eframe::App for PromptBuilderApp {
                     }
                 });
         });
+
+        // Handle manual directive fulfillment
+        if let Some(directives) = pending_fulfill_send {
+            if let Some(root) = self.project_root.clone() {
+                let payload = execute_directives(&root, &directives);
+                self.auto_fetch_count = 0;
+                self.active_conv_mut().messages.push(ChatMessage {
+                    role: "user".to_string(),
+                    content: payload,
+                    metrics: None,
+                });
+                self.save_active_conv();
+                self.send_to_ollama(ctx);
+            } else {
+                self.status = "Error: Open a project folder before fulfilling requests.".to_string();
+            }
+        }
+
+        if let Some(directives) = pending_fulfill_copy {
+            if let Some(root) = self.project_root.clone() {
+                let payload = execute_directives(&root, &directives);
+                let approx = payload.len() / 4;
+                ctx.copy_text(payload);
+                self.status = format!("Copied fulfilled directives to clipboard (~{approx}t)");
+            } else {
+                self.status = "Error: Open a project folder before fulfilling requests.".to_string();
+            }
+        }
 
         // Handle per-message Delete / Rewind
         if let Some(idx) = rewind_msg_idx {
