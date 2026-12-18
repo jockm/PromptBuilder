@@ -3,19 +3,22 @@ mod config;
 mod directives;
 mod history;
 mod ollama;
+mod tree;
 
 use eframe::egui;
+
+pub const APP_VERSION: &str = "0.2";
 
 fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1280.0, 820.0])
-            .with_min_inner_size([840.0, 520.0]),
+            .with_inner_size([1320.0, 860.0])
+            .with_min_inner_size([880.0, 560.0]),
         ..Default::default()
     };
 
     eframe::run_native(
-        "PromptBuilder",
+        &format!("PromptBuilder {APP_VERSION}"),
         options,
         Box::new(|_cc| Ok(Box::new(app::PromptBuilderApp::new()))),
     )

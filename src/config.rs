@@ -2,10 +2,11 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::PathBuf;
 
-pub const CURRENT_RULES_VERSION: u32 = 3;
+pub const CURRENT_RULES_VERSION: u32 = 4;
 
-pub const DEFAULT_STANDING_RULES: &str = "\
+pub const CODING_XML_RULES: &str = "\
 <rules>
+0. For general questions, reply in plain text. Only use <list>, <file>, <edit>, or <write> when asked to inspect, create, or modify code/files.
 1. Context uses <file path=\"...\" lines=\"start-end\">...</file> and <list path=\"...\">...</list>.
 2. All paths MUST be relative to the project root (no leading \"/\", no \"..\").
 3. To inspect more files before answering, reply ONLY with self-closing tags (one per line):
@@ -27,16 +28,152 @@ pub const DEFAULT_STANDING_RULES: &str = "\
 6. Be terse. Output only requested code or direct answers. Never repeat unchanged code.
 </rules>";
 
+pub const CODE_REVIEW_RULES: &str = "\
+<rules>
+1. Context uses <file path=\"...\" lines=\"start-end\">...</file> and <list path=\"...\">...</list>.
+2. To inspect additional files before reviewing, reply ONLY with:
+   <list path=\"dir\" />
+   <file path=\"relative/path\" />
+   <file path=\"relative/path\" lines=\"start-end\" />
+3. Review the provided code concisely: list bugs, edge cases, and performance or safety issues with file/line references. Do not rewrite whole files unless asked.
+</rules>";
+
+pub const PLAIN_CHAT_RULES: &str = "\
+Be direct, concise, and accurate. Answer in plain text without extra filler.";
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RulePreset {
+    pub name: String,
+    pub content: String,
+}
+
+pub fn default_rule_presets() -> Vec<RulePreset> {
+    vec![
+        RulePreset {
+            name: "Coding (XML)".to_string(),
+            content: CODING_XML_RULES.to_string(),
+        },
+        RulePreset {
+            name: "Code Review".to_string(),
+            content: CODE_REVIEW_RULES.to_string(),
+        },
+        RulePreset {
+            name: "Plain Chat".to_string(),
+            content: PLAIN_CHAT_RULES.to_string(),
+        },
+    ]
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub enum ThinkMode {
+    #[default]
+    Auto,
+    Off,
+    On,
+    Low,
+    Medium,
+    High,
+}
+
+impl ThinkMode {
+    pub const ALL: [ThinkMode; 6] = [
+        ThinkMode::Auto,
+        ThinkMode::Off,
+        ThinkMode::On,
+        ThinkMode::Low,
+        ThinkMode::Medium,
+        ThinkMode::High,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ThinkMode::Auto => "Auto",
+            ThinkMode::Off => "Off",
+            ThinkMode::On => "On",
+            ThinkMode::Low => "Low",
+            ThinkMode::Medium => "Medium",
+            ThinkMode::High => "High",
+        }
+    }
+
+    pub fn to_json_value(self) -> Option<serde_json::Value> {
+        match self {
+            ThinkMode::Auto => None,
+            ThinkMode::Off => Some(serde_json::Value::Bool(false)),
+            ThinkMode::On => Some(serde_json::Value::Bool(true)),
+            ThinkMode::Low => Some(serde_json::Value::String("low".to_string())),
+            ThinkMode::Medium => Some(serde_json::Value::String("medium".to_string())),
+            ThinkMode::High => Some(serde_json::Value::String("high".to_string())),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ModelOptions {
+    #[serde(default)]
+    pub num_ctx: Option<u32>,
+    #[serde(default)]
+    pub think: ThinkMode,
+    #[serde(default)]
+    pub use_temperature: bool,
+    #[serde(default = "default_temp")]
+    pub temperature: f32,
+    #[serde(default)]
+    pub use_repeat_penalty: bool,
+    #[serde(default = "default_repeat_penalty")]
+    pub repeat_penalty: f32,
+    #[serde(default)]
+    pub num_predict: Option<i32>,
+}
+
+fn default_temp() -> f32 {
+    0.2
+}
+
+fn default_repeat_penalty() -> f32 {
+    1.15
+}
+
+impl Default for ModelOptions {
+    fn default() -> Self {
+        Self {
+            num_ctx: None,
+            think: ThinkMode::Auto,
+            use_temperature: false,
+            temperature: default_temp(),
+            use_repeat_penalty: false,
+            repeat_penalty: default_repeat_penalty(),
+            num_predict: None,
+        }
+    }
+}
+
+impl ModelOptions {
+    pub fn apply_coding_preset(&mut self) {
+        self.use_temperature = true;
+        self.temperature = 0.2;
+        self.use_repeat_penalty = true;
+        self.repeat_penalty = 1.15;
+        if self.num_ctx.is_none() {
+            self.num_ctx = Some(8192);
+        }
+    }
+}
+
 fn default_keep_alive() -> String {
     "5m".to_string()
 }
 
-fn default_dark_mode() -> bool {
+fn default_true() -> bool {
     true
 }
 
 fn default_zoom_factor() -> f32 {
     1.0
+}
+
+fn default_active_preset() -> String {
+    "Coding (XML)".to_string()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -49,10 +186,18 @@ pub struct AppConfig {
     pub keep_alive: String,
     #[serde(default)]
     pub rules_version: u32,
-    #[serde(default = "default_dark_mode")]
+    #[serde(default = "default_true")]
     pub dark_mode: bool,
     #[serde(default = "default_zoom_factor")]
     pub zoom_factor: f32,
+    #[serde(default = "default_true")]
+    pub include_rules: bool,
+    #[serde(default = "default_rule_presets")]
+    pub rule_presets: Vec<RulePreset>,
+    #[serde(default = "default_active_preset")]
+    pub active_preset: String,
+    #[serde(default)]
+    pub model_options: ModelOptions,
 }
 
 impl Default for AppConfig {
@@ -60,12 +205,16 @@ impl Default for AppConfig {
         Self {
             ollama_url: "http://localhost:11434".to_string(),
             selected_model: String::new(),
-            standing_rules: DEFAULT_STANDING_RULES.to_string(),
+            standing_rules: CODING_XML_RULES.to_string(),
             last_project_dir: None,
             keep_alive: default_keep_alive(),
             rules_version: CURRENT_RULES_VERSION,
-            dark_mode: default_dark_mode(),
+            dark_mode: true,
             zoom_factor: default_zoom_factor(),
+            include_rules: true,
+            rule_presets: default_rule_presets(),
+            active_preset: default_active_preset(),
+            model_options: ModelOptions::default(),
         }
     }
 }
@@ -84,8 +233,28 @@ impl AppConfig {
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_default();
 
+        if cfg.rule_presets.is_empty() {
+            cfg.rule_presets = default_rule_presets();
+        }
+
         if cfg.rules_version < CURRENT_RULES_VERSION {
-            cfg.standing_rules = DEFAULT_STANDING_RULES.to_string();
+            cfg.standing_rules = CODING_XML_RULES.to_string();
+            cfg.active_preset = default_active_preset();
+            if let Some(p) = cfg
+                .rule_presets
+                .iter_mut()
+                .find(|p| p.name == "Coding (XML)")
+            {
+                p.content = CODING_XML_RULES.to_string();
+            } else {
+                cfg.rule_presets.insert(
+                    0,
+                    RulePreset {
+                        name: "Coding (XML)".to_string(),
+                        content: CODING_XML_RULES.to_string(),
+                    },
+                );
+            }
             cfg.rules_version = CURRENT_RULES_VERSION;
             cfg.save();
         }

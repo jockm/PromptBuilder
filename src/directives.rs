@@ -24,6 +24,30 @@ pub enum CodeChange {
     },
 }
 
+#[derive(Debug, Clone)]
+pub enum ChangePreview {
+    Edit {
+        path: String,
+        found: bool,
+        error: Option<String>,
+        search: String,
+        replace: String,
+    },
+    Write {
+        path: String,
+        exists: bool,
+        error: Option<String>,
+        old_lines: usize,
+        new_lines: usize,
+        content: String,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct UndoSnapshot {
+    pub entries: Vec<(PathBuf, Option<String>)>,
+}
+
 fn extract_attr(tag: &str, name: &str) -> Option<String> {
     for quote in ['"', '\''] {
         let pat = format!("{name}={quote}");
@@ -246,7 +270,6 @@ pub fn parse_changes(text: &str) -> Vec<CodeChange> {
         let open_tag = &text[tag_start..=tag_start + tag_end_rel];
         let body_start = tag_start + tag_end_rel + 1;
 
-        // Skip self-closing tags like <file path="..." />
         if open_tag.ends_with("/>") {
             pos = body_start;
             continue;
@@ -264,7 +287,6 @@ pub fn parse_changes(text: &str) -> Vec<CodeChange> {
                 body_start + close_rel + close_tag.len(),
             )
         } else if kind != TagKind::Edit {
-            // Gracefully handle models that forget the closing </write> or </file> tag
             (&text[body_start..], text.len())
         } else {
             break;
@@ -316,12 +338,80 @@ pub fn parse_changes(text: &str) -> Vec<CodeChange> {
     changes
 }
 
-pub fn apply_changes(root: &Path, changes: &[CodeChange]) -> Result<usize, String> {
+pub fn build_preview(root: &Path, changes: &[CodeChange]) -> Vec<ChangePreview> {
+    changes
+        .iter()
+        .map(|change| match change {
+            CodeChange::Edit {
+                path,
+                search,
+                replace,
+            } => match safe_resolve_existing(root, path) {
+                Ok(target) => match fs::read_to_string(&target) {
+                    Ok(existing) => ChangePreview::Edit {
+                        path: path.clone(),
+                        found: existing.contains(search.as_str()),
+                        error: None,
+                        search: search.clone(),
+                        replace: replace.clone(),
+                    },
+                    Err(e) => ChangePreview::Edit {
+                        path: path.clone(),
+                        found: false,
+                        error: Some(format!("Read error: {e}")),
+                        search: search.clone(),
+                        replace: replace.clone(),
+                    },
+                },
+                Err(e) => ChangePreview::Edit {
+                    path: path.clone(),
+                    found: false,
+                    error: Some(e),
+                    search: search.clone(),
+                    replace: replace.clone(),
+                },
+            },
+            CodeChange::Write { path, content } => match safe_resolve_for_write(root, path) {
+                Ok(target) => {
+                    let existing = fs::read_to_string(&target).ok();
+                    let old_lines = existing.as_ref().map(|s| s.lines().count()).unwrap_or(0);
+                    ChangePreview::Write {
+                        path: path.clone(),
+                        exists: existing.is_some(),
+                        error: None,
+                        old_lines,
+                        new_lines: content.lines().count(),
+                        content: content.clone(),
+                    }
+                }
+                Err(e) => ChangePreview::Write {
+                    path: path.clone(),
+                    exists: false,
+                    error: Some(e),
+                    old_lines: 0,
+                    new_lines: content.lines().count(),
+                    content: content.clone(),
+                },
+            },
+        })
+        .collect()
+}
+
+pub fn apply_changes_with_undo(
+    root: &Path,
+    changes: &[CodeChange],
+) -> Result<(usize, UndoSnapshot), String> {
+    let mut snapshot_entries: Vec<(PathBuf, Option<String>)> = Vec::new();
     let mut applied = 0;
+
     for change in changes {
         match change {
             CodeChange::Write { path, content } => {
                 let target = safe_resolve_for_write(root, path)?;
+                if !snapshot_entries.iter().any(|(p, _)| p == &target) {
+                    let prev = fs::read_to_string(&target).ok();
+                    snapshot_entries.push((target.clone(), prev));
+                }
                 if let Some(parent) = target.parent() {
                     fs::create_dir_all(parent)
                         .map_err(|e| format!("Failed creating dirs for {path}: {e}"))?;
@@ -341,6 +431,9 @@ pub fn apply_changes(root: &Path, changes: &[CodeChange]) -> Result<usize, Strin
                 if !existing.contains(search.as_str()) {
                     return Err(format!("SEARCH block not found in {path}"));
                 }
+                if !snapshot_entries.iter().any(|(p, _)| p == &target) {
+                    snapshot_entries.push((target.clone(), Some(existing.clone())));
+                }
                 let updated = existing.replacen(search.as_str(), replace.as_str(), 1);
                 fs::write(&target, updated)
                     .map_err(|e| format!("Failed writing {path}: {e}"))?;
@@ -348,5 +441,31 @@ pub fn apply_changes(root: &Path, changes: &[CodeChange]) -> Result<usize, Strin
             }
         }
     }
-    Ok(applied)
+
+    Ok((
+        applied,
+        UndoSnapshot {
+            entries: snapshot_entries,
+        },
+    ))
+}
+
+pub fn undo_snapshot(snapshot: &UndoSnapshot) -> Result<usize, String> {
+    let mut restored = 0;
+    for (path, prev) in &snapshot.entries {
+        match prev {
+            Some(content) => {
+                fs::write(path, content)
+                    .map_err(|e| format!("Failed restoring {}: {e}", path.display()))?;
+            }
+            None => {
+                if path.exists() {
+                    fs::remove_file(path)
+                        .map_err(|e| format!("Failed removing {}: {e}", path.display()))?;
+                }
+            }
+        }
+        restored += 1;
+    }
+    Ok(restored)
 }
