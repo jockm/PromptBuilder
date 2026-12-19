@@ -1126,13 +1126,13 @@ impl eframe::App for PromptBuilderApp {
             });
 
         // Left Column: Standing Rules + Model Options + Project Tree + Outline Editor + Copy/Send/Stop
-        let max_left_width = (ctx.screen_rect().width() - 260.0).max(320.0);
+        let max_left_width = (ctx.screen_rect().width() - 280.0).max(360.0);
         let left_frame = egui::Frame::side_top_panel(&ctx.style())
             .inner_margin(egui::Margin::symmetric(12.0, 10.0));
         egui::SidePanel::left("left_pane")
             .frame(left_frame)
             .default_width(460.0)
-            .min_width(330.0)
+            .min_width(360.0)
             .max_width(max_left_width)
             .resizable(true)
             .show(ctx, |ui| {
@@ -1460,11 +1460,12 @@ impl eframe::App for PromptBuilderApp {
                         self.reload_file_tree();
                     }
                     if let Some(root) = &self.project_root {
-                        ui.label(
-                            egui::RichText::new(root.to_string_lossy().as_ref())
-                                .small()
-                                .weak(),
-                        );
+                        let path_str = root.to_string_lossy();
+                        ui.add(
+                            egui::Label::new(egui::RichText::new(path_str.as_ref()).small().weak())
+                                .truncate(),
+                        )
+                        .on_hover_text(path_str.as_ref());
                     }
                 });
 
@@ -1518,7 +1519,10 @@ impl eframe::App for PromptBuilderApp {
                         "↑↓ nav • Tab/Shift+Tab indent • Ctrl+Enter send"
                     };
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(egui::RichText::new(send_hint).small().weak());
+                        ui.add(
+                            egui::Label::new(egui::RichText::new(send_hint).small().weak())
+                                .truncate(),
+                        );
                     });
                 });
 
