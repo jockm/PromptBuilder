@@ -1,4 +1,6 @@
+use crate::secrets;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
 
@@ -205,8 +207,15 @@ pub struct AppConfig {
     pub ollama_url: String,
     #[serde(default = "default_openai_url")]
     pub openai_url: String,
-    #[serde(default)]
+    /// Legacy plaintext field: migrated to OS Keychain on load and never written back.
+    #[serde(default, skip_serializing)]
     pub api_key: String,
+    /// Non-secret list of normalized URLs that have a key saved in the OS Keychain.
+    #[serde(default)]
+    pub saved_key_urls: Vec<String>,
+    /// Non-secret links: normalized_url -> target_normalized_url whose Keychain entry is reused.
+    #[serde(default)]
+    pub key_links: BTreeMap<String, String>,
     pub selected_model: String,
     pub standing_rules: String,
     pub last_project_dir: Option<PathBuf>,
@@ -237,6 +246,8 @@ impl Default for AppConfig {
             ollama_url: "http://localhost:11434".to_string(),
             openai_url: default_openai_url(),
             api_key: String::new(),
+            saved_key_urls: Vec::new(),
+            key_links: BTreeMap::new(),
             selected_model: String::new(),
             standing_rules: CODING_XML_RULES.to_string(),
             last_project_dir: None,
@@ -268,6 +279,35 @@ impl AppConfig {
         }
     }
 
+    pub fn linked_target(&self, url: &str) -> Option<&str> {
+        let norm = secrets::normalize_url(url);
+        self.key_links.get(&norm).map(|s| s.as_str())
+    }
+
+    pub fn effective_key_url(&self, url: &str) -> String {
+        let norm = secrets::normalize_url(url);
+        self.key_links.get(&norm).cloned().unwrap_or(norm)
+    }
+
+    pub fn has_saved_key(&self, url: &str) -> bool {
+        let norm = secrets::normalize_url(url);
+        self.saved_key_urls.iter().any(|u| u == &norm)
+    }
+
+    pub fn record_saved_key(&mut self, url: &str) {
+        let norm = secrets::normalize_url(url);
+        if !norm.is_empty() && !self.saved_key_urls.iter().any(|u| u == &norm) {
+            self.saved_key_urls.push(norm);
+            self.saved_key_urls.sort();
+        }
+    }
+
+    pub fn remove_saved_key(&mut self, url: &str) {
+        let norm = secrets::normalize_url(url);
+        self.saved_key_urls.retain(|u| u != &norm);
+        self.key_links.retain(|_, target| target != &norm);
+    }
+
     fn config_path() -> Option<PathBuf> {
         dirs::config_dir().map(|d| d.join("promptbuilder").join("config.json"))
     }
@@ -283,6 +323,18 @@ impl AppConfig {
 
         if cfg.rule_presets.is_empty() {
             cfg.rule_presets = default_rule_presets();
+        }
+
+        let mut dirty = false;
+
+        // Migrate any legacy plaintext api_key into OS Keychain and wipe it from config.json
+        if !cfg.api_key.trim().is_empty() {
+            let target_url = cfg.active_url().to_string();
+            if secrets::set_key(&target_url, &cfg.api_key).is_ok() {
+                cfg.record_saved_key(&target_url);
+                cfg.api_key.clear();
+                dirty = true;
+            }
         }
 
         if cfg.rules_version < CURRENT_RULES_VERSION {
@@ -304,9 +356,13 @@ impl AppConfig {
                 );
             }
             cfg.rules_version = CURRENT_RULES_VERSION;
+            dirty = true;
+        }
+
+        cfg.zoom_factor = cfg.zoom_factor.clamp(0.75, 2.0);
+        if dirty {
             cfg.save();
         }
-        cfg.zoom_factor = cfg.zoom_factor.clamp(0.75, 2.0);
         cfg
     }
 

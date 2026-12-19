@@ -11,6 +11,7 @@ use crate::history::Conversation;
 use crate::ollama::{
     fetch_models, fetch_ps, stream_chat, unload_model, ChatMessage, MessageMetrics, RunningModel,
 };
+use crate::secrets;
 use crate::theme;
 use crate::tree::TreeNode;
 use eframe::egui;
@@ -62,6 +63,9 @@ pub struct PromptBuilderApp {
     config: AppConfig,
     ui_initialized: bool,
     show_api_key: bool,
+    api_key_draft: String,
+    active_key_cache: String,
+    active_key_loaded_for: String,
     models: Vec<String>,
     running_models: Vec<RunningModel>,
     last_ps_poll: Instant,
@@ -123,6 +127,9 @@ impl PromptBuilderApp {
             config,
             ui_initialized: false,
             show_api_key: false,
+            api_key_draft: String::new(),
+            active_key_cache: String::new(),
+            active_key_loaded_for: String::new(),
             models: Vec::new(),
             running_models: Vec::new(),
             last_ps_poll: Instant::now(),
@@ -151,9 +158,36 @@ impl PromptBuilderApp {
             rx,
         };
 
+        app.reload_active_key();
         app.refresh_models(None);
         app.refresh_ps(None);
         app
+    }
+
+    fn reload_active_key(&mut self) {
+        let target = self.config.effective_key_url(self.config.active_url());
+        if self.active_key_loaded_for == target {
+            return;
+        }
+        self.active_key_loaded_for = target.clone();
+        match secrets::get_key(&target) {
+            Ok(Some(k)) => {
+                self.active_key_cache = k;
+                self.config.record_saved_key(&target);
+            }
+            Ok(None) => {
+                self.active_key_cache.clear();
+            }
+            Err(e) => {
+                self.active_key_cache.clear();
+                self.status = format!("Error: {e}");
+            }
+        }
+    }
+
+    fn force_reload_active_key(&mut self) {
+        self.active_key_loaded_for.clear();
+        self.reload_active_key();
     }
 
     fn reload_file_tree(&mut self) {
@@ -227,7 +261,7 @@ impl PromptBuilderApp {
     fn refresh_models(&mut self, ctx: Option<&egui::Context>) {
         let backend = self.config.backend;
         let url = self.config.active_url().to_string();
-        let api_key = self.config.api_key.clone();
+        let api_key = self.active_key_cache.clone();
         let tx = self.tx.clone();
         let ctx_clone = ctx.cloned();
         self.is_loading_models = true;
@@ -246,7 +280,7 @@ impl PromptBuilderApp {
         self.last_ps_poll = Instant::now();
         let backend = self.config.backend;
         let url = self.config.active_url().to_string();
-        let api_key = self.config.api_key.clone();
+        let api_key = self.active_key_cache.clone();
         let tx = self.tx.clone();
         let ctx_clone = ctx.cloned();
 
@@ -264,7 +298,7 @@ impl PromptBuilderApp {
             return;
         }
         let url = self.config.ollama_url.clone();
-        let api_key = self.config.api_key.clone();
+        let api_key = self.active_key_cache.clone();
         let model = self.config.selected_model.clone();
         let tx = self.tx.clone();
         let ctx_clone = ctx.clone();
@@ -434,7 +468,7 @@ impl PromptBuilderApp {
 
         let backend = self.config.backend;
         let url = self.config.active_url().to_string();
-        let api_key = self.config.api_key.clone();
+        let api_key = self.active_key_cache.clone();
         let model = self.config.selected_model.clone();
         let keep_alive = self.config.keep_alive.clone();
         let opts = self.config.model_options.clone();
@@ -684,6 +718,8 @@ impl eframe::App for PromptBuilderApp {
                         });
                     if self.config.backend != prev_backend {
                         self.config.save();
+                        self.api_key_draft.clear();
+                        self.reload_active_key();
                         self.models.clear();
                         self.running_models.clear();
                         self.refresh_models(Some(ctx));
@@ -696,10 +732,13 @@ impl eframe::App for PromptBuilderApp {
                     );
                     if url_resp.lost_focus() {
                         self.config.save();
+                        self.api_key_draft.clear();
+                        self.reload_active_key();
                     }
 
                     if ui.button("Refresh").clicked() {
                         self.config.save();
+                        self.reload_active_key();
                         self.refresh_models(Some(ctx));
                         self.refresh_ps(Some(ctx));
                     }
@@ -833,31 +872,148 @@ impl eframe::App for PromptBuilderApp {
                     }
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let toggle_lbl = if self.show_api_key { "Hide" } else { "Show" };
-                        if ui
-                            .small_button(toggle_lbl)
-                            .on_hover_text("Show or mask API key")
-                            .clicked()
-                        {
-                            self.show_api_key = !self.show_api_key;
-                        }
-                        let key_resp = ui
-                            .add(
-                                egui::TextEdit::singleline(&mut self.config.api_key)
-                                    .password(!self.show_api_key)
-                                    .desired_width(150.0)
-                                    .hint_text("optional Bearer key"),
+                        let cur_norm = secrets::normalize_url(self.config.active_url());
+                        let linked_target = self.config.linked_target(&cur_norm).map(str::to_string);
+                        let has_own_key = linked_target.is_none() && self.config.has_saved_key(&cur_norm);
+                        let other_key_urls: Vec<String> = self
+                            .config
+                            .saved_key_urls
+                            .iter()
+                            .filter(|u| **u != cur_norm)
+                            .cloned()
+                            .collect();
+
+                        if let Some(target) = &linked_target {
+                            if ui
+                                .small_button("Unlink")
+                                .on_hover_text("Stop reusing this URL's key")
+                                .clicked()
+                            {
+                                self.config.key_links.remove(&cur_norm);
+                                self.config.save();
+                                self.force_reload_active_key();
+                                self.refresh_models(Some(ctx));
+                                self.refresh_ps(Some(ctx));
+                            }
+                            ui.label(
+                                egui::RichText::new(format!("🔒 Using key from {target}"))
+                                    .small()
+                                    .weak(),
                             )
-                            .on_hover_text(
-                                "Sent as Authorization: Bearer <key> when non-empty (saved in config.json)",
-                            );
-                        if key_resp.lost_focus() {
-                            self.config.save();
-                            if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                            .on_hover_text("Key is read directly from OS Keychain in memory and never exposed");
+                        } else {
+                            if has_own_key
+                                && ui
+                                    .small_button("Clear")
+                                    .on_hover_text("Remove saved key for this URL from OS Keychain")
+                                    .clicked()
+                            {
+                                match secrets::delete_key(&cur_norm) {
+                                    Ok(()) => {
+                                        self.config.remove_saved_key(&cur_norm);
+                                        self.config.save();
+                                        self.api_key_draft.clear();
+                                        self.force_reload_active_key();
+                                        self.status = "Removed API key from OS Keychain".to_string();
+                                        self.refresh_models(Some(ctx));
+                                        self.refresh_ps(Some(ctx));
+                                    }
+                                    Err(e) => {
+                                        self.status = format!("Error: {e}");
+                                    }
+                                }
+                            }
+
+                            let save_clicked = ui
+                                .add_enabled(
+                                    !self.api_key_draft.trim().is_empty(),
+                                    egui::Button::new("Save").small(),
+                                )
+                                .on_hover_text("Save API key for this URL to OS Keychain")
+                                .clicked();
+
+                            let toggle_lbl = if self.show_api_key { "Hide" } else { "Show" };
+                            if ui
+                                .small_button(toggle_lbl)
+                                .on_hover_text("Show or mask typed key")
+                                .clicked()
+                            {
+                                self.show_api_key = !self.show_api_key;
+                            }
+
+                            let hint = if has_own_key {
+                                "🔒 Saved in Keychain (type to replace)"
+                            } else {
+                                "optional Bearer key"
+                            };
+                            let key_resp = ui
+                                .add(
+                                    egui::TextEdit::singleline(&mut self.api_key_draft)
+                                        .id(egui::Id::new("api_key_input"))
+                                        .password(!self.show_api_key)
+                                        .desired_width(165.0)
+                                        .hint_text(hint),
+                                )
+                                .on_hover_text(
+                                    "Stored per-URL in your OS Keychain (press Enter or Save)",
+                                );
+
+                            let enter_pressed =
+                                key_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                            if (save_clicked || enter_pressed) && !self.api_key_draft.trim().is_empty() {
+                                match secrets::set_key(&cur_norm, &self.api_key_draft) {
+                                    Ok(()) => {
+                                        self.config.record_saved_key(&cur_norm);
+                                        self.config.save();
+                                        self.api_key_draft.clear();
+                                        self.force_reload_active_key();
+                                        self.status = "Saved API key to OS Keychain".to_string();
+                                        self.refresh_models(Some(ctx));
+                                        self.refresh_ps(Some(ctx));
+                                    }
+                                    Err(e) => {
+                                        self.status = format!("Error: {e}");
+                                    }
+                                }
+                            }
+                        }
+
+                        if !other_key_urls.is_empty() {
+                            let mut chosen = linked_target.clone();
+                            let combo_label = match &chosen {
+                                None => "Own key".to_string(),
+                                Some(_) => "Linked".to_string(),
+                            };
+                            egui::ComboBox::from_id_salt("key_source_selector")
+                                .width(78.0)
+                                .selected_text(combo_label)
+                                .show_ui(ui, |ui| {
+                                    ui.selectable_value(&mut chosen, None, "Own key");
+                                    for other in &other_key_urls {
+                                        ui.selectable_value(
+                                            &mut chosen,
+                                            Some(other.clone()),
+                                            format!("Use: {other}"),
+                                        );
+                                    }
+                                });
+                            if chosen != linked_target {
+                                match chosen {
+                                    Some(target) => {
+                                        self.config.key_links.insert(cur_norm.clone(), target);
+                                    }
+                                    None => {
+                                        self.config.key_links.remove(&cur_norm);
+                                    }
+                                }
+                                self.config.save();
+                                self.api_key_draft.clear();
+                                self.force_reload_active_key();
                                 self.refresh_models(Some(ctx));
                                 self.refresh_ps(Some(ctx));
                             }
                         }
+
                         ui.label(egui::RichText::new("API Key:").small().weak());
                     });
                 });
@@ -1324,6 +1480,7 @@ impl eframe::App for PromptBuilderApp {
                 let mut indent_delta: Option<(usize, isize)> = None;
                 let mut move_focus: Option<usize> = None;
 
+                let outline_area_w = ui.available_width();
                 egui::ScrollArea::vertical()
                     .id_salt("outline_scroll")
                     .auto_shrink([false, true])
@@ -1367,9 +1524,11 @@ impl eframe::App for PromptBuilderApp {
 
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 4.0;
+                                ui.spacing_mut().button_padding = egui::vec2(4.0, 2.0);
                                 ui.add_space((indent as f32) * 16.0);
                                 ui.label("•");
-                                let text_w = (ui.available_width() - 122.0).max(40.0);
+                                let reserved = if self.outline.len() > 1 { 154.0 } else { 126.0 };
+                                let text_w = (outline_area_w - (indent as f32) * 16.0 - reserved).max(40.0);
                                 let resp = ui.add(
                                     egui::TextEdit::singleline(&mut self.outline[idx].text)
                                         .id(item_id)

@@ -3,6 +3,7 @@ mod config;
 mod directives;
 mod history;
 mod ollama;
+mod secrets;
 mod theme;
 mod tree;
 
