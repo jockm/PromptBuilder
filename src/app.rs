@@ -779,68 +779,65 @@ impl eframe::App for PromptBuilderApp {
                         self.trigger_unload(ctx);
                     }
 
-                    ui.separator();
-                    if ui.button("Open Folder...").clicked() {
-                        if let Some(folder) = rfd::FileDialog::new().pick_folder() {
-                            self.project_root = Some(folder.clone());
-                            self.config.last_project_dir = Some(folder);
-                            self.selections.clear();
-                            self.reload_file_tree();
-                            self.config.save();
-                        }
-                    }
-
-                    ui.separator();
-                    let current_title = self.active_conv().title.clone();
-                    let mut switch_idx: Option<usize> = None;
-                    egui::ComboBox::from_id_salt("conv_selector")
-                        .width(150.0)
-                        .selected_text(current_title)
-                        .show_ui(ui, |ui| {
-                            for (i, conv) in self.conversations.iter().enumerate() {
-                                let label = format!("{} ({})", conv.title, conv.messages.len());
-                                if ui
-                                    .selectable_label(i == self.active_conv_idx, label)
-                                    .clicked()
-                                    && !self.is_streaming
-                                {
-                                    switch_idx = Some(i);
-                                }
-                            }
-                        });
-                    if let Some(i) = switch_idx {
-                        self.active_conv_idx = i;
-                        self.auto_fetch_count = 0;
-                        self.last_metrics = None;
-                    }
-
-                    if ui
-                        .add_enabled(!self.is_streaming, egui::Button::new("New"))
-                        .clicked()
-                    {
-                        self.new_conversation();
-                    }
-
-                    if ui
-                        .add_enabled(!self.is_streaming, egui::Button::new("Clear"))
-                        .clicked()
-                    {
-                        self.active_conv_mut().messages.clear();
-                        self.active_conv_mut().title = "New conversation".to_string();
-                        self.save_active_conv();
-                        self.auto_fetch_count = 0;
-                        self.last_metrics = None;
-                        self.status = "Cleared conversation".to_string();
-                    }
-
-                    if ui
-                        .add_enabled(!self.is_streaming, egui::Button::new("Delete"))
-                        .on_hover_text("Delete current conversation from disk")
-                        .clicked()
-                    {
-                        self.delete_active_conversation();
-                    }
                 });
+
+                ui.add_space(4.0);
+
+                ui.allocate_ui_with_layout(
+                    egui::vec2(ui.available_width(), ui.spacing().interact_size.y),
+                    egui::Layout::right_to_left(egui::Align::Center).with_main_wrap(true),
+                    |ui| {
+                        if ui
+                            .add_enabled(!self.is_streaming, egui::Button::new("Delete"))
+                            .on_hover_text("Delete current conversation from disk")
+                            .clicked()
+                        {
+                            self.delete_active_conversation();
+                        }
+
+                        if ui
+                            .add_enabled(!self.is_streaming, egui::Button::new("Clear"))
+                            .clicked()
+                        {
+                            self.active_conv_mut().messages.clear();
+                            self.active_conv_mut().title = "New conversation".to_string();
+                            self.save_active_conv();
+                            self.auto_fetch_count = 0;
+                            self.last_metrics = None;
+                            self.status = "Cleared conversation".to_string();
+                        }
+
+                        if ui
+                            .add_enabled(!self.is_streaming, egui::Button::new("New"))
+                            .clicked()
+                        {
+                            self.new_conversation();
+                        }
+
+                        let current_title = self.active_conv().title.clone();
+                        let mut switch_idx: Option<usize> = None;
+                        egui::ComboBox::from_id_salt("conv_selector")
+                            .width(150.0)
+                            .selected_text(current_title)
+                            .show_ui(ui, |ui| {
+                                for (i, conv) in self.conversations.iter().enumerate() {
+                                    let label = format!("{} ({})", conv.title, conv.messages.len());
+                                    if ui
+                                        .selectable_label(i == self.active_conv_idx, label)
+                                        .clicked()
+                                        && !self.is_streaming
+                                    {
+                                        switch_idx = Some(i);
+                                    }
+                                }
+                            });
+                        if let Some(i) = switch_idx {
+                            self.active_conv_idx = i;
+                            self.auto_fetch_count = 0;
+                            self.last_metrics = None;
+                        }
+                    },
+                );
 
                 ui.add_space(4.0);
 
@@ -1441,6 +1438,19 @@ impl eframe::App for PromptBuilderApp {
                                 .small()
                                 .color(pal.accent),
                         );
+                    }
+                    if ui
+                        .small_button("Open Folder...")
+                        .on_hover_text("Choose a project folder")
+                        .clicked()
+                    {
+                        if let Some(folder) = rfd::FileDialog::new().pick_folder() {
+                            self.project_root = Some(folder.clone());
+                            self.config.last_project_dir = Some(folder);
+                            self.selections.clear();
+                            self.reload_file_tree();
+                            self.config.save();
+                        }
                     }
                     if ui
                         .small_button("↻")
