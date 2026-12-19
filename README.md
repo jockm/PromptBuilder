@@ -1,76 +1,65 @@
-# PromptBuilder 0.2
+# PromptBuilder
 
-A lightweight native desktop GUI (Rust + `egui`) for getting fast, reliable results from locally hosted Ollama models on constrained hardware. Instead of heavy agent wrappers, PromptBuilder lets you hand-pick exact files and line ranges, write terse outline prompts, control Ollama sampling/context settings directly, and keep context tight.
+A lightweight, native Rust (`egui`) desktop workbench for building structured LLM prompts from a local codebase, streaming responses from **Ollama** or **llamafile / OpenAI-compatible** servers, and applying code changes safely with diff previews and undo.
 
 ## Features
 
-### Ollama Integration & Live Telemetry
-* **Flexible Connection:** Connect to any local or remote Ollama URL, refresh available models, and switch models between turns.
-* **Live `/api/ps` Status Strip:** Displays currently loaded models in memory, including GPU/CPU offload percentage, size in GB, and active `context_length`.
-* **One-Click Unload:** Immediately free RAM/VRAM (`keep_alive: 0`) with the **Unload** button next to the model selector.
-* **True Socket Cancellation:** Clicking **Stop** immediately aborts the async request and closes the HTTP connection—even during prompt prefill.
-* **Real Speed & KV-Cache Metrics:** Parses Ollama's final stream chunk to display actual generation speed (`tok/s`), prompt token counts, **KV-cache hit %**, and model load time in both the footer and individual transcript replies.
+### Backends & Authentication
+* **Backend Switcher (`Ollama` | `llamafile / OpenAI`):** Switch cleanly between Ollama and any OpenAI-compatible server (`llamafile`, `llama-server`, LM Studio, etc.) with separate persisted URLs.
+* **Live Server Status:** Polls `/api/ps` on Ollama (VRAM %, size, context length, plus one-click **Unload**) and `/props` / `/health` on `llamafile` / `llama.cpp` servers.
+* **Streaming & Metrics:** Streams responses live with `<think>` / `reasoning_content` support and per-message token speed, prompt size, and KV-cache hit metrics.
+* **Secure Per-URL API Keys:** Optional `Authorization: Bearer <key>` authentication stored in your OS's native credential store (**macOS Keychain**, **Windows Credential Manager**, or **Linux Secret Service**) — never written to `config.json`.
+* **Non-Exposing Key Linking:** Reuse a saved key from another URL via the **Own key / Use: `<url>`** selector; the key is read directly from the OS Keychain in memory and never displayed on screen.
 
-### Model Options
-A collapsible **Model Options** panel (persisted in `config.json`) lets you tune Ollama per-request:
-* **Context Window (`num_ctx`):** Choose `Default` or explicitly set `4096` through `65536`.
-* **Thinking Mode (`think`):** Toggle `Auto`, `Off`, `On`, `Low`, `Medium`, or `High` for reasoning models.
-* **Sampling Controls:** Enable and adjust `temperature`, `repeat_penalty`, and `num_predict` (max output tokens), or apply the one-click **Coding Preset** (`temp: 0.2`, `repeat_penalty: 1.15`, `num_ctx: 8192`).
+### Prompt Composer & Project Tree
+* **`.gitignore`-Aware File Tree:** Browse any project folder with case-insensitive alphabetical sorting (directories grouped first), per-file approximate token counts (`~Nt`), and optional `start-end` line ranges.
+* **Collapsible File Tree:** Collapse **Project Files** to expand the **Prompt Outline** area while keeping a `(N selected)` badge visible on the header.
+* **Keyboard-First Prompt Outline:** Build hierarchical bullet instructions with `Enter` (add item), `Tab` / `Shift+Tab` (indent/outdent), `↑` / `↓` (navigate), `Backspace` on empty items (remove), and `⌘+Enter` / `Ctrl+Enter` (send).
+* **Standing Rules & Presets:** Built-in presets (`Coding (XML)`, `Code Review`, `Plain Chat`) plus custom saved presets, with an **Include Rules** toggle that applies to both **Copy** and **Send**.
+* **Model Options:** Configure `Temperature`, `Repeat Penalty`, `Max Tokens`, and a one-click **Coding Preset** (plus Ollama-specific `num_ctx` and `Think` controls).
 
-### Standing Rules & Presets
-* **Built-In Presets:** Switch between **Coding (XML)** (includes a plain-text gatekeeping rule for general questions), **Code Review**, and **Plain Chat**.
-* **Custom Presets:** Edit rules directly (auto-saved to disk) or save new named presets with **+ Save As**.
-* **Include Rules Toggle:** Controls whether Standing Rules are attached on **both Copy and Send**.
+### Directives, Code Editing & External LLMs
+* **File/Directory Directives (`<file>`, `<list>`):** Toggle **Auto-fetch** to automatically fulfill model file requests (up to 3 rounds), or uncheck it to approve manually with **Fulfill & Send** / **Fulfill & Copy**.
+* **Diff Preview & Undo (`<edit>`, `<write>`):** Preview `SEARCH/REPLACE` edits and file writes in a modal before applying, with one-click **Undo Apply** in the footer and **Save As...** for generated files.
+* **External LLM Workflow:** Use **Copy** to grab the composed prompt and **Paste Reply...** to bring responses from web LLMs into the transcript with full directive/apply support.
 
-### Project File Tree & Outline Editor
-* **`.gitignore`-Aware Full-Width Tree:** Respects `.gitignore`, global gitignore, and `.git/info/exclude`, with a `↻` rescan button, checkboxes, optional line ranges (`start-end`), and right-aligned token estimates.
-* **Outline Prompt Editor:** Write structured, direct bullet-point instructions with full keyboard navigation.
-* **Auto-Fetch Directives:** Automatically fulfills `<list>` and `<file>` requests from the model (capped at 3 round-trips per turn).
+### Interface & History
+* **Persistent Conversations:** Switch, create, clear, or delete conversations, and **Rewind** or delete individual messages.
+* **Custom Theme & Native Typography:** Loads native OS UI and monospace fonts with refined light/dark palettes, card-based transcript messages (`YOU` / `LLM` badges), and zoom controls (`A-` / `100%` / `A+`).
 
-### Diff Preview, Apply & Undo
-* **Color-Coded Diff Preview:** Clicking **Apply (N)** on an assistant reply containing `<edit>` (`SEARCH/REPLACE`) or `<write>` blocks opens a preview modal showing matched/unmatched edits and file overwrites before touching disk.
-* **Undo Apply:** Every applied batch records a snapshot; click **Undo Apply** in the footer to restore modified files or remove newly created ones.
-* **Save As...:** Save individual file outputs directly via a native file dialog rooted in your open project folder.
+## Getting Started
 
-### External LLM Workflow (Copy & Paste Reply)
-* **Copy:** Copies the exact outgoing prompt (with or without Standing Rules) to the clipboard so you can paste it into an external LLM (such as the Gemini web app).
-* **Paste Reply...:** Located in the bottom footer, this modal lets you paste an external LLM's response back into the transcript—optionally recording your current outline and selected files as the `YOU` turn first—so you can keep history unified and still use **Apply** / **Save As...** on the response.
-
-### Transcript, History & UI
-* **Transcript Controls:** Dotted dividers separate prompts from replies; heavy double dividers separate turns. Each message includes **Copy**, **Rewind** (prune from that message onward), and **×** (delete single message).
-* **Persistent Conversations:** Switch between, create (**New**), **Clear**, or **Delete** saved chat histories.
-* **Theme & Zoom:** Light/Dark mode toggle and `A-` / `100%` / `A+` scaling in the footer, saved to `config.json`.
-
-## Prerequisites
-
+### Prerequisites
 * [Rust toolchain](https://rustup.rs/) (`cargo`)
-* A running [Ollama](https://ollama.com/) instance (local or remote)
+* A running **Ollama** instance (`http://localhost:11434`) or **llamafile / OpenAI-compatible** server (`http://127.0.0.1:8080`)
 
-## Running
-
+### Build & Run
 ```zsh
-cargo run
+cargo run --release
 ```
 
-For an optimized release binary:
-
+### Connecting to a Remote `llamafile` / `llama-server`
+Start the server bound to `0.0.0.0` (with an optional `--api-key`):
 ```zsh
-cargo build --release
-./target/release/promptbuilder
+./llama-server -m your-model.gguf --host 0.0.0.0 --port 8080 --ctx-size 16384 --api-key "your-secret-key"
+```
+In PromptBuilder, select **llamafile / OpenAI**, enter `http://<host>:8080`, paste the key into **API Key** and click **Save**, then click **Refresh**.
+
+## Project Structure
+
+```text
+src/
+├── main.rs        # Application entry point & window setup
+├── app.rs         # Main egui UI, state management, and async worker loop
+├── config.rs      # Persisted AppConfig, rule presets, and model options
+├── secrets.rs     # Native OS Keychain / Credential Manager API key storage
+├── ollama.rs      # HTTP & SSE streaming clients (Ollama + OpenAI-compatible)
+├── directives.rs  # <file>, <list>, <edit>, <write> parsing, preview, apply, undo
+├── tree.rs        # .gitignore-aware, case-insensitively sorted file tree
+├── history.rs     # Conversation persistence
+└── theme.rs       # Native font loading, light/dark palettes, and UI styling
 ```
 
-## Keyboard Shortcuts
-
-| Shortcut | Action |
-| :--- | :--- |
-| `Enter` | Add a new outline item below and focus it |
-| `Tab` / `Shift+Tab` | Indent / outdent current outline item |
-| `Up` / `Down` | Move focus between outline items |
-| `Backspace` (on empty item) | Remove item and focus previous |
-| `Cmd+Enter` / `Ctrl+Enter` | Send prompt |
-| `Cmd+` / `Cmd-` / `Cmd+0` | Zoom UI in / out / reset (`Ctrl` on Windows/Linux) |
-
-## Data Locations
-
-* **Config (`config.json`):** Stored in your OS config directory (e.g., `~/Library/Application Support/promptbuilder/` on macOS).
-* **Conversations:** Stored as JSON files in your OS local data directory under `promptbuilder/conversations/`.
+## Configuration & Data Locations
+* **Config:** `~/Library/Application Support/promptbuilder/config.json` (macOS) / `%APPDATA%\promptbuilder\config.json` (Windows) / `~/.config/promptbuilder/config.json` (Linux)
+* **API Keys:** Stored securely under service `promptbuilder-api-keys` in macOS Keychain, Windows Credential Manager, or Linux Secret Service.
