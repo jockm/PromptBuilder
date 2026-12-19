@@ -11,6 +11,7 @@ use crate::history::Conversation;
 use crate::ollama::{
     fetch_models, fetch_ps, stream_chat, unload_model, ChatMessage, MessageMetrics, RunningModel,
 };
+use crate::theme;
 use crate::tree::TreeNode;
 use eframe::egui;
 use std::collections::BTreeMap;
@@ -54,41 +55,6 @@ struct ApplyModalState {
 struct PasteModalState {
     text: String,
     include_current_prompt: bool,
-}
-
-fn draw_dotted_divider(ui: &mut egui::Ui) {
-    let (rect, _) = ui.allocate_exact_size(
-        egui::vec2(ui.available_width(), 12.0),
-        egui::Sense::hover(),
-    );
-    let y = rect.center().y;
-    let color = ui.visuals().widgets.noninteractive.bg_stroke.color;
-    let stroke = egui::Stroke::new(1.5_f32, color);
-    let painter = ui.painter();
-
-    let dot_len = 2.0;
-    let step = 6.0;
-    let mut x = rect.left();
-    while x < rect.right() {
-        let x_end = (x + dot_len).min(rect.right());
-        painter.line_segment([egui::pos2(x, y), egui::pos2(x_end, y)], stroke);
-        x += step;
-    }
-}
-
-fn draw_heavy_double_divider(ui: &mut egui::Ui) {
-    let (rect, _) = ui.allocate_exact_size(
-        egui::vec2(ui.available_width(), 18.0),
-        egui::Sense::hover(),
-    );
-    let y1 = rect.center().y - 3.0;
-    let y2 = rect.center().y + 3.0;
-    let color = ui.visuals().widgets.inactive.fg_stroke.color;
-    let stroke = egui::Stroke::new(2.5_f32, color);
-    let painter = ui.painter();
-
-    painter.line_segment([egui::pos2(rect.left(), y1), egui::pos2(rect.right(), y1)], stroke);
-    painter.line_segment([egui::pos2(rect.left(), y2), egui::pos2(rect.right(), y2)], stroke);
 }
 
 pub struct PromptBuilderApp {
@@ -205,11 +171,7 @@ impl PromptBuilderApp {
     }
 
     fn apply_theme(&self, ctx: &egui::Context) {
-        if self.config.dark_mode {
-            ctx.set_visuals(egui::Visuals::dark());
-        } else {
-            ctx.set_visuals(egui::Visuals::light());
-        }
+        theme::apply_theme(ctx, self.config.dark_mode);
     }
 
     fn set_zoom(&mut self, ctx: &egui::Context, new_zoom: f32) {
@@ -672,6 +634,7 @@ impl PromptBuilderApp {
 impl eframe::App for PromptBuilderApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         if !self.ui_initialized {
+            theme::setup_fonts(ctx);
             self.apply_theme(ctx);
             ctx.set_zoom_factor(self.config.zoom_factor);
             self.ui_initialized = true;
@@ -700,306 +663,328 @@ impl eframe::App for PromptBuilderApp {
         }
 
         let is_ollama = self.config.backend == BackendKind::Ollama;
+        let pal = theme::palette(self.config.dark_mode);
 
         // Top Header Bar
-        egui::TopBottomPanel::top("header").show(ctx, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                // Backend switcher
-                let prev_backend = self.config.backend;
-                egui::ComboBox::from_id_salt("backend_selector")
-                    .width(120.0)
-                    .selected_text(self.config.backend.label())
-                    .show_ui(ui, |ui| {
-                        for kind in BackendKind::ALL {
-                            ui.selectable_value(&mut self.config.backend, kind, kind.label());
-                        }
-                    });
-                if self.config.backend != prev_backend {
-                    self.config.save();
-                    self.models.clear();
-                    self.running_models.clear();
-                    self.refresh_models(Some(ctx));
-                    self.refresh_ps(Some(ctx));
-                }
+        let header_frame = egui::Frame::side_top_panel(&ctx.style())
+            .inner_margin(egui::Margin::symmetric(12.0, 8.0));
+        egui::TopBottomPanel::top("header")
+            .frame(header_frame)
+            .show(ctx, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    // Backend switcher
+                    let prev_backend = self.config.backend;
+                    egui::ComboBox::from_id_salt("backend_selector")
+                        .width(128.0)
+                        .selected_text(self.config.backend.label())
+                        .show_ui(ui, |ui| {
+                            for kind in BackendKind::ALL {
+                                ui.selectable_value(&mut self.config.backend, kind, kind.label());
+                            }
+                        });
+                    if self.config.backend != prev_backend {
+                        self.config.save();
+                        self.models.clear();
+                        self.running_models.clear();
+                        self.refresh_models(Some(ctx));
+                        self.refresh_ps(Some(ctx));
+                    }
 
-                let url_resp = ui.add(
-                    egui::TextEdit::singleline(self.config.active_url_mut()).desired_width(175.0),
-                );
-                if url_resp.lost_focus() {
-                    self.config.save();
-                }
-
-                if ui.button("Refresh").clicked() {
-                    self.config.save();
-                    self.refresh_models(Some(ctx));
-                    self.refresh_ps(Some(ctx));
-                }
-
-                ui.separator();
-                ui.label("Model:");
-                let prev_model = self.config.selected_model.clone();
-                egui::ComboBox::from_id_salt("model_selector")
-                    .selected_text(if self.config.selected_model.is_empty() {
-                        "(none)"
-                    } else {
-                        &self.config.selected_model
-                    })
-                    .show_ui(ui, |ui| {
-                        for m in &self.models {
-                            ui.selectable_value(&mut self.config.selected_model, m.clone(), m);
-                        }
-                    });
-                if self.config.selected_model != prev_model {
-                    self.config.save();
-                }
-
-                let unload_tip = if is_ollama {
-                    "Immediately unload selected model from RAM/VRAM"
-                } else {
-                    "Unload is only supported on Ollama (llamafile manages its own model process)"
-                };
-                if ui
-                    .add_enabled(
-                        is_ollama && !self.is_streaming && !self.config.selected_model.is_empty(),
-                        egui::Button::new("Unload"),
-                    )
-                    .on_hover_text(unload_tip)
-                    .clicked()
-                {
-                    self.trigger_unload(ctx);
-                }
-
-                ui.separator();
-                if ui.button("Open Folder...").clicked() {
-                    if let Some(folder) = rfd::FileDialog::new().pick_folder() {
-                        self.project_root = Some(folder.clone());
-                        self.config.last_project_dir = Some(folder);
-                        self.selections.clear();
-                        self.reload_file_tree();
+                    let url_resp = ui.add(
+                        egui::TextEdit::singleline(self.config.active_url_mut())
+                            .desired_width(175.0),
+                    );
+                    if url_resp.lost_focus() {
                         self.config.save();
                     }
-                }
 
-                ui.separator();
-                let current_title = self.active_conv().title.clone();
-                let mut switch_idx: Option<usize> = None;
-                egui::ComboBox::from_id_salt("conv_selector")
-                    .width(150.0)
-                    .selected_text(current_title)
-                    .show_ui(ui, |ui| {
-                        for (i, conv) in self.conversations.iter().enumerate() {
-                            let label = format!("{} ({})", conv.title, conv.messages.len());
-                            if ui
-                                .selectable_label(i == self.active_conv_idx, label)
-                                .clicked()
-                                && !self.is_streaming
-                            {
-                                switch_idx = Some(i);
+                    if ui.button("Refresh").clicked() {
+                        self.config.save();
+                        self.refresh_models(Some(ctx));
+                        self.refresh_ps(Some(ctx));
+                    }
+
+                    ui.separator();
+                    ui.label("Model:");
+                    let prev_model = self.config.selected_model.clone();
+                    egui::ComboBox::from_id_salt("model_selector")
+                        .selected_text(if self.config.selected_model.is_empty() {
+                            "(none)"
+                        } else {
+                            &self.config.selected_model
+                        })
+                        .show_ui(ui, |ui| {
+                            for m in &self.models {
+                                ui.selectable_value(&mut self.config.selected_model, m.clone(), m);
                             }
-                        }
-                    });
-                if let Some(i) = switch_idx {
-                    self.active_conv_idx = i;
-                    self.auto_fetch_count = 0;
-                    self.last_metrics = None;
-                }
+                        });
+                    if self.config.selected_model != prev_model {
+                        self.config.save();
+                    }
 
-                if ui
-                    .add_enabled(!self.is_streaming, egui::Button::new("New"))
-                    .clicked()
-                {
-                    self.new_conversation();
-                }
-
-                if ui
-                    .add_enabled(!self.is_streaming, egui::Button::new("Clear"))
-                    .clicked()
-                {
-                    self.active_conv_mut().messages.clear();
-                    self.active_conv_mut().title = "New conversation".to_string();
-                    self.save_active_conv();
-                    self.auto_fetch_count = 0;
-                    self.last_metrics = None;
-                    self.status = "Cleared conversation".to_string();
-                }
-
-                if ui
-                    .add_enabled(!self.is_streaming, egui::Button::new("Delete"))
-                    .on_hover_text("Delete current conversation from disk")
-                    .clicked()
-                {
-                    self.delete_active_conversation();
-                }
-            });
-
-            // Live /api/ps (Ollama) or /props / /health (llamafile) status strip + optional API Key
-            ui.horizontal(|ui| {
-                let status_label = if is_ollama { "Loaded:" } else { "Server:" };
-                ui.label(egui::RichText::new(status_label).small().strong());
-                if self.running_models.is_empty() {
-                    let empty_msg = if is_ollama {
-                        "(none in memory)"
+                    let unload_tip = if is_ollama {
+                        "Immediately unload selected model from RAM/VRAM"
                     } else {
-                        "(not reachable)"
+                        "Unload is only supported on Ollama (llamafile manages its own model process)"
                     };
-                    ui.label(egui::RichText::new(empty_msg).small().weak());
-                } else {
-                    let badges: Vec<String> =
-                        self.running_models.iter().map(|m| m.format_badge()).collect();
-                    ui.label(egui::RichText::new(badges.join("  |  ")).small().weak());
-                }
-                if ui
-                    .small_button("↻")
-                    .on_hover_text("Refresh server status")
-                    .clicked()
-                {
-                    self.refresh_ps(Some(ctx));
-                }
-
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let toggle_lbl = if self.show_api_key { "Hide" } else { "Show" };
                     if ui
-                        .small_button(toggle_lbl)
-                        .on_hover_text("Show or mask API key")
+                        .add_enabled(
+                            is_ollama
+                                && !self.is_streaming
+                                && !self.config.selected_model.is_empty(),
+                            egui::Button::new("Unload"),
+                        )
+                        .on_hover_text(unload_tip)
                         .clicked()
                     {
-                        self.show_api_key = !self.show_api_key;
+                        self.trigger_unload(ctx);
                     }
-                    let key_resp = ui
-                        .add(
-                            egui::TextEdit::singleline(&mut self.config.api_key)
-                                .password(!self.show_api_key)
-                                .desired_width(150.0)
-                                .hint_text("optional Bearer key"),
-                        )
-                        .on_hover_text("Sent as Authorization: Bearer <key> when non-empty (saved in config.json)");
-                    if key_resp.lost_focus() {
-                        self.config.save();
-                        if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                            self.refresh_models(Some(ctx));
-                            self.refresh_ps(Some(ctx));
+
+                    ui.separator();
+                    if ui.button("Open Folder...").clicked() {
+                        if let Some(folder) = rfd::FileDialog::new().pick_folder() {
+                            self.project_root = Some(folder.clone());
+                            self.config.last_project_dir = Some(folder);
+                            self.selections.clear();
+                            self.reload_file_tree();
+                            self.config.save();
                         }
                     }
-                    ui.label(egui::RichText::new("API Key:").small().weak());
+
+                    ui.separator();
+                    let current_title = self.active_conv().title.clone();
+                    let mut switch_idx: Option<usize> = None;
+                    egui::ComboBox::from_id_salt("conv_selector")
+                        .width(150.0)
+                        .selected_text(current_title)
+                        .show_ui(ui, |ui| {
+                            for (i, conv) in self.conversations.iter().enumerate() {
+                                let label = format!("{} ({})", conv.title, conv.messages.len());
+                                if ui
+                                    .selectable_label(i == self.active_conv_idx, label)
+                                    .clicked()
+                                    && !self.is_streaming
+                                {
+                                    switch_idx = Some(i);
+                                }
+                            }
+                        });
+                    if let Some(i) = switch_idx {
+                        self.active_conv_idx = i;
+                        self.auto_fetch_count = 0;
+                        self.last_metrics = None;
+                    }
+
+                    if ui
+                        .add_enabled(!self.is_streaming, egui::Button::new("New"))
+                        .clicked()
+                    {
+                        self.new_conversation();
+                    }
+
+                    if ui
+                        .add_enabled(!self.is_streaming, egui::Button::new("Clear"))
+                        .clicked()
+                    {
+                        self.active_conv_mut().messages.clear();
+                        self.active_conv_mut().title = "New conversation".to_string();
+                        self.save_active_conv();
+                        self.auto_fetch_count = 0;
+                        self.last_metrics = None;
+                        self.status = "Cleared conversation".to_string();
+                    }
+
+                    if ui
+                        .add_enabled(!self.is_streaming, egui::Button::new("Delete"))
+                        .on_hover_text("Delete current conversation from disk")
+                        .clicked()
+                    {
+                        self.delete_active_conversation();
+                    }
+                });
+
+                ui.add_space(4.0);
+
+                // Live /api/ps (Ollama) or /props / /health (llamafile) status strip + optional API Key
+                ui.horizontal(|ui| {
+                    let status_label = if is_ollama { "Loaded:" } else { "Server:" };
+                    ui.label(egui::RichText::new(status_label).small().strong());
+                    if self.running_models.is_empty() {
+                        let empty_msg = if is_ollama {
+                            "(none in memory)"
+                        } else {
+                            "(not reachable)"
+                        };
+                        ui.label(egui::RichText::new(empty_msg).small().weak());
+                    } else {
+                        let badges: Vec<String> = self
+                            .running_models
+                            .iter()
+                            .map(|m| m.format_badge())
+                            .collect();
+                        ui.label(egui::RichText::new(badges.join("  |  ")).small().weak());
+                    }
+                    if ui
+                        .small_button("↻")
+                        .on_hover_text("Refresh server status")
+                        .clicked()
+                    {
+                        self.refresh_ps(Some(ctx));
+                    }
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let toggle_lbl = if self.show_api_key { "Hide" } else { "Show" };
+                        if ui
+                            .small_button(toggle_lbl)
+                            .on_hover_text("Show or mask API key")
+                            .clicked()
+                        {
+                            self.show_api_key = !self.show_api_key;
+                        }
+                        let key_resp = ui
+                            .add(
+                                egui::TextEdit::singleline(&mut self.config.api_key)
+                                    .password(!self.show_api_key)
+                                    .desired_width(150.0)
+                                    .hint_text("optional Bearer key"),
+                            )
+                            .on_hover_text(
+                                "Sent as Authorization: Bearer <key> when non-empty (saved in config.json)",
+                            );
+                        if key_resp.lost_focus() {
+                            self.config.save();
+                            if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                                self.refresh_models(Some(ctx));
+                                self.refresh_ps(Some(ctx));
+                            }
+                        }
+                        ui.label(egui::RichText::new("API Key:").small().weak());
+                    });
                 });
             });
-        });
 
         // Bottom Status Bar + Metrics + Paste Reply + Undo + Theme & Zoom
-        egui::TopBottomPanel::bottom("status_bar").show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                let is_err = self.status.starts_with("Error")
-                    || self.status.starts_with("Backend error")
-                    || self.status.starts_with("Ollama error")
-                    || self.status.starts_with("Apply failed")
-                    || self.status.starts_with("Save failed")
-                    || self.status.starts_with("Undo failed");
-                let err_color = if self.config.dark_mode {
-                    egui::Color32::LIGHT_RED
-                } else {
-                    egui::Color32::from_rgb(185, 30, 30)
-                };
-                let text = if is_err {
-                    egui::RichText::new(&self.status).small().color(err_color)
-                } else {
-                    egui::RichText::new(&self.status).small().weak()
-                };
-                ui.label(text);
-
-                if let Some(m) = &self.last_metrics {
-                    let summary = m.format_summary();
-                    if !summary.is_empty() {
-                        ui.separator();
-                        ui.label(egui::RichText::new(summary).small().weak());
-                    }
-                }
-
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let theme_label = if self.config.dark_mode {
-                        "☀ Light"
+        let footer_frame = egui::Frame::side_top_panel(&ctx.style())
+            .inner_margin(egui::Margin::symmetric(12.0, 6.0));
+        egui::TopBottomPanel::bottom("status_bar")
+            .frame(footer_frame)
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    let is_err = self.status.starts_with("Error")
+                        || self.status.starts_with("Backend error")
+                        || self.status.starts_with("Ollama error")
+                        || self.status.starts_with("Apply failed")
+                        || self.status.starts_with("Save failed")
+                        || self.status.starts_with("Undo failed");
+                    let text = if is_err {
+                        egui::RichText::new(&self.status).small().color(pal.danger)
                     } else {
-                        "🌙 Dark"
+                        egui::RichText::new(&self.status).small().weak()
                     };
-                    if ui
-                        .small_button(theme_label)
-                        .on_hover_text("Toggle light/dark theme")
-                        .clicked()
-                    {
-                        self.config.dark_mode = !self.config.dark_mode;
-                        self.apply_theme(ctx);
-                        self.config.save();
+                    ui.label(text);
+
+                    if let Some(m) = &self.last_metrics {
+                        let summary = m.format_summary();
+                        if !summary.is_empty() {
+                            ui.separator();
+                            ui.label(egui::RichText::new(summary).small().weak());
+                        }
                     }
 
-                    ui.separator();
-
-                    let zoom_hint = if cfg!(target_os = "macos") {
-                        "Zoom (⌘+ / ⌘- / ⌘0)"
-                    } else {
-                        "Zoom (Ctrl+ / Ctrl- / Ctrl+0)"
-                    };
-                    if ui.small_button("A+").on_hover_text(zoom_hint).clicked() {
-                        let next = self.config.zoom_factor + ZOOM_STEP;
-                        self.set_zoom(ctx, next);
-                    }
-                    let pct = (self.config.zoom_factor * 100.0).round() as i32;
-                    if ui
-                        .small_button(format!("{pct}%"))
-                        .on_hover_text("Reset zoom to 100%")
-                        .clicked()
-                    {
-                        self.set_zoom(ctx, 1.0);
-                    }
-                    if ui.small_button("A-").on_hover_text(zoom_hint).clicked() {
-                        let next = self.config.zoom_factor - ZOOM_STEP;
-                        self.set_zoom(ctx, next);
-                    }
-
-                    ui.separator();
-
-                    if ui
-                        .add_enabled(!self.is_streaming, egui::Button::new("Paste Reply...").small())
-                        .on_hover_text("Paste a response from an external LLM (e.g. Gemini) into the transcript")
-                        .clicked()
-                    {
-                        let has_outgoing = !self.build_user_prompt().trim().is_empty();
-                        self.paste_modal = Some(PasteModalState {
-                            text: String::new(),
-                            include_current_prompt: has_outgoing,
-                        });
-                    }
-
-                    if !self.undo_stack.is_empty()
-                        && ui
-                            .small_button("Undo Apply")
-                            .on_hover_text("Revert the most recent Apply operation")
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let theme_label = if self.config.dark_mode {
+                            "☀ Light"
+                        } else {
+                            "🌙 Dark"
+                        };
+                        if ui
+                            .small_button(theme_label)
+                            .on_hover_text("Toggle light/dark theme")
                             .clicked()
-                    {
-                        if let Some(snap) = self.undo_stack.pop() {
-                            match undo_snapshot(&snap) {
-                                Ok(n) => {
-                                    self.reload_file_tree();
-                                    self.status = format!("Reverted {n} file(s)");
-                                }
-                                Err(e) => {
-                                    self.status = format!("Undo failed: {e}");
+                        {
+                            self.config.dark_mode = !self.config.dark_mode;
+                            self.apply_theme(ctx);
+                            self.config.save();
+                        }
+
+                        ui.separator();
+
+                        let zoom_hint = if cfg!(target_os = "macos") {
+                            "Zoom (⌘+ / ⌘- / ⌘0)"
+                        } else {
+                            "Zoom (Ctrl+ / Ctrl- / Ctrl+0)"
+                        };
+                        if ui.small_button("A+").on_hover_text(zoom_hint).clicked() {
+                            let next = self.config.zoom_factor + ZOOM_STEP;
+                            self.set_zoom(ctx, next);
+                        }
+                        let pct = (self.config.zoom_factor * 100.0).round() as i32;
+                        if ui
+                            .small_button(format!("{pct}%"))
+                            .on_hover_text("Reset zoom to 100%")
+                            .clicked()
+                        {
+                            self.set_zoom(ctx, 1.0);
+                        }
+                        if ui.small_button("A-").on_hover_text(zoom_hint).clicked() {
+                            let next = self.config.zoom_factor - ZOOM_STEP;
+                            self.set_zoom(ctx, next);
+                        }
+
+                        ui.separator();
+
+                        if ui
+                            .add_enabled(
+                                !self.is_streaming,
+                                egui::Button::new("Paste Reply...").small(),
+                            )
+                            .on_hover_text(
+                                "Paste a response from an external LLM (e.g. Gemini) into the transcript",
+                            )
+                            .clicked()
+                        {
+                            let has_outgoing = !self.build_user_prompt().trim().is_empty();
+                            self.paste_modal = Some(PasteModalState {
+                                text: String::new(),
+                                include_current_prompt: has_outgoing,
+                            });
+                        }
+
+                        if !self.undo_stack.is_empty()
+                            && ui
+                                .small_button("Undo Apply")
+                                .on_hover_text("Revert the most recent Apply operation")
+                                .clicked()
+                        {
+                            if let Some(snap) = self.undo_stack.pop() {
+                                match undo_snapshot(&snap) {
+                                    Ok(n) => {
+                                        self.reload_file_tree();
+                                        self.status = format!("Reverted {n} file(s)");
+                                    }
+                                    Err(e) => {
+                                        self.status = format!("Undo failed: {e}");
+                                    }
                                 }
                             }
                         }
-                    }
+                    });
                 });
             });
-        });
 
         // Left Column: Standing Rules + Model Options + Project Tree + Outline Editor + Copy/Send/Stop
         let max_left_width = (ctx.screen_rect().width() - 260.0).max(320.0);
+        let left_frame = egui::Frame::side_top_panel(&ctx.style())
+            .inner_margin(egui::Margin::symmetric(12.0, 10.0));
         egui::SidePanel::left("left_pane")
-            .default_width(450.0)
-            .min_width(320.0)
+            .frame(left_frame)
+            .default_width(460.0)
+            .min_width(330.0)
             .max_width(max_left_width)
             .resizable(true)
             .show(ctx, |ui| {
                 // Collapsible Standing Rules with Presets
-                egui::CollapsingHeader::new("Standing Rules")
+                egui::CollapsingHeader::new(egui::RichText::new("Standing Rules").strong())
                     .default_open(false)
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
@@ -1104,15 +1089,16 @@ impl eframe::App for PromptBuilderApp {
                     });
 
                 // Collapsible Model Options (num_ctx, think, sampling)
-                egui::CollapsingHeader::new("Model Options")
+                egui::CollapsingHeader::new(egui::RichText::new("Model Options").strong())
                     .default_open(false)
                     .show(ui, |ui| {
                         let mut changed = false;
 
                         ui.add_enabled_ui(is_ollama, |ui| {
                             ui.horizontal(|ui| {
-                                ui.label("Context (num_ctx):")
-                                    .on_disabled_hover_text("Set context size via llamafile launch flags (-c)");
+                                ui.label("Context (num_ctx):").on_disabled_hover_text(
+                                    "Set context size via llamafile launch flags (-c)",
+                                );
                                 let ctx_label = match self.config.model_options.num_ctx {
                                     None => "Default".to_string(),
                                     Some(n) => format!("{n}"),
@@ -1265,7 +1251,9 @@ impl eframe::App for PromptBuilderApp {
                         }
                     });
 
+                ui.add_space(4.0);
                 ui.separator();
+                ui.add_space(4.0);
 
                 // Project Files Header + Full-Width .gitignore-aware Tree
                 ui.horizontal(|ui| {
@@ -1306,7 +1294,9 @@ impl eframe::App for PromptBuilderApp {
                         }
                     });
 
+                ui.add_space(4.0);
                 ui.separator();
+                ui.add_space(4.0);
 
                 // Outline Editor
                 ui.horizontal(|ui| {
@@ -1379,7 +1369,7 @@ impl eframe::App for PromptBuilderApp {
                                 ui.spacing_mut().item_spacing.x = 4.0;
                                 ui.add_space((indent as f32) * 16.0);
                                 ui.label("•");
-                                let text_w = (ui.available_width() - 116.0).max(40.0);
+                                let text_w = (ui.available_width() - 122.0).max(40.0);
                                 let resp = ui.add(
                                     egui::TextEdit::singleline(&mut self.outline[idx].text)
                                         .id(item_id)
@@ -1394,7 +1384,7 @@ impl eframe::App for PromptBuilderApp {
                                 {
                                     add_after = Some((idx, indent));
                                 }
-                                let btn_size = egui::vec2(22.0, 20.0);
+                                let btn_size = egui::vec2(24.0, 22.0);
                                 if ui
                                     .add_sized(btn_size, egui::Button::new("<"))
                                     .on_hover_text("Outdent (Shift+Tab)")
@@ -1450,7 +1440,9 @@ impl eframe::App for PromptBuilderApp {
                     ctx.request_repaint();
                 }
 
+                ui.add_space(4.0);
                 ui.separator();
+                ui.add_space(4.0);
 
                 // Include Rules (wired to Copy AND Send) + Copy (left) | Send / Stop (right)
                 ui.horizontal(|ui| {
@@ -1482,7 +1474,8 @@ impl eframe::App for PromptBuilderApp {
                                     .strong()
                                     .color(egui::Color32::WHITE),
                             )
-                            .fill(egui::Color32::from_rgb(180, 50, 50));
+                            .fill(pal.danger)
+                            .stroke(egui::Stroke::NONE);
                             if ui
                                 .add(stop_btn)
                                 .on_hover_text("Immediately cancel request and close socket")
@@ -1497,8 +1490,15 @@ impl eframe::App for PromptBuilderApp {
                             } else {
                                 "Send prompt (Ctrl+Enter)"
                             };
+                            let send_btn = egui::Button::new(
+                                egui::RichText::new("  Send  ")
+                                    .strong()
+                                    .color(egui::Color32::WHITE),
+                            )
+                            .fill(pal.accent)
+                            .stroke(egui::Stroke::NONE);
                             if ui
-                                .add_enabled(can_send, egui::Button::new("  Send  "))
+                                .add_enabled(can_send, send_btn)
                                 .on_hover_text(send_tooltip)
                                 .clicked()
                             {
@@ -1533,7 +1533,7 @@ impl eframe::App for PromptBuilderApp {
                 });
             });
 
-        // Right Column: Conversation Transcript
+        // Right Column: Conversation Transcript (Card Layout)
         let mut open_apply_preview: Option<Vec<CodeChange>> = None;
         let mut pending_save_as: Option<(String, String)> = None;
         let mut pending_fulfill_send: Option<Vec<Directive>> = None;
@@ -1541,176 +1541,232 @@ impl eframe::App for PromptBuilderApp {
         let mut delete_msg_idx: Option<usize> = None;
         let mut rewind_msg_idx: Option<usize> = None;
         let msg_count = self.active_conv().messages.len();
-        let dark_mode = self.config.dark_mode;
         let is_streaming = self.is_streaming;
         let has_model = !self.config.selected_model.is_empty();
 
-        egui::CentralPanel::default().show(ctx, |ui| {
-            ui.strong("Transcript");
-            ui.separator();
-
-            egui::ScrollArea::vertical()
-                .id_salt("transcript_scroll")
-                .stick_to_bottom(true)
-                .show(ui, |ui| {
-                    let messages = &self.active_conv().messages;
-                    for (i, msg) in messages.iter().enumerate() {
-                        if i > 0 {
-                            let prev_role = messages[i - 1].role.as_str();
-                            if prev_role == "user" && msg.role == "assistant" {
-                                draw_dotted_divider(ui);
-                            } else {
-                                draw_heavy_double_divider(ui);
-                            }
-                        }
-                        ui.horizontal(|ui| {
-                            let user_color = if dark_mode {
-                                egui::Color32::LIGHT_BLUE
-                            } else {
-                                egui::Color32::from_rgb(0, 90, 180)
-                            };
-                            let llm_color = if dark_mode {
-                                egui::Color32::LIGHT_GREEN
-                            } else {
-                                egui::Color32::from_rgb(20, 130, 50)
-                            };
-                            let label = match msg.role.as_str() {
-                                "user" => egui::RichText::new("YOU").strong().color(user_color),
-                                "assistant" => egui::RichText::new("LLM").strong().color(llm_color),
-                                other => egui::RichText::new(other.to_uppercase()).strong(),
-                            };
-                            ui.label(label);
-
-                            if ui.small_button("Copy").clicked() {
-                                ctx.copy_text(msg.content.clone());
-                            }
-
-                            if msg.role == "assistant" {
-                                let directives = parse_directives(&msg.content);
-                                if !directives.is_empty() {
-                                    if ui
-                                        .add_enabled(
-                                            !is_streaming && has_model,
-                                            egui::Button::new(format!(
-                                                "Fulfill & Send ({})",
-                                                directives.len()
-                                            ))
-                                            .small(),
-                                        )
-                                        .on_hover_text(
-                                            "Read requested files/dirs and send back to the LLM",
-                                        )
-                                        .clicked()
-                                    {
-                                        pending_fulfill_send = Some(directives.clone());
-                                    }
-                                    if ui
-                                        .small_button(format!(
-                                            "Fulfill & Copy ({})",
-                                            directives.len()
-                                        ))
-                                        .on_hover_text(
-                                            "Read requested files/dirs and copy to clipboard",
-                                        )
-                                        .clicked()
-                                    {
-                                        pending_fulfill_copy = Some(directives);
-                                    }
-                                }
-
-                                let changes = parse_changes(&msg.content);
-                                if !changes.is_empty() {
-                                    if ui
-                                        .small_button(format!("Apply ({})", changes.len()))
-                                        .on_hover_text("Preview and apply changes to project")
-                                        .clicked()
-                                    {
-                                        open_apply_preview = Some(changes.clone());
-                                    }
-
-                                    let writes: Vec<(&String, &String)> = changes
-                                        .iter()
-                                        .filter_map(|c| match c {
-                                            CodeChange::Write { path, content } => {
-                                                Some((path, content))
-                                            }
-                                            _ => None,
-                                        })
-                                        .collect();
-
-                                    for (path, content) in &writes {
-                                        let fname = Path::new(path.as_str())
-                                            .file_name()
-                                            .and_then(|n| n.to_str())
-                                            .unwrap_or("output.txt");
-                                        let btn_label = if writes.len() == 1 {
-                                            "Save As...".to_string()
-                                        } else {
-                                            format!("Save {fname}...")
-                                        };
-                                        if ui
-                                            .small_button(btn_label)
-                                            .on_hover_text(format!("Save {fname} to disk"))
-                                            .clicked()
-                                        {
-                                            pending_save_as =
-                                                Some((fname.to_string(), (*content).clone()));
-                                        }
-                                    }
-                                }
-
-                                if let Some(m) = &msg.metrics {
-                                    let s = m.format_summary();
-                                    if !s.is_empty() {
-                                        ui.label(egui::RichText::new(s).small().weak());
-                                    }
-                                }
-                            }
-
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    if ui
-                                        .add_enabled(!is_streaming, egui::Button::new("×").small())
-                                        .on_hover_text("Delete this message")
-                                        .clicked()
-                                    {
-                                        delete_msg_idx = Some(i);
-                                    }
-                                    if ui
-                                        .add_enabled(
-                                            !is_streaming,
-                                            egui::Button::new("Rewind").small(),
-                                        )
-                                        .on_hover_text(
-                                            "Remove this message and all messages after it",
-                                        )
-                                        .clicked()
-                                    {
-                                        rewind_msg_idx = Some(i);
-                                    }
-                                },
-                            );
-                        });
-
-                        let display_text = if self.is_streaming
-                            && i + 1 == msg_count
-                            && msg.role == "assistant"
-                            && msg.content.is_empty()
-                        {
-                            "(waiting for model...)"
-                        } else {
-                            msg.content.as_str()
-                        };
-                        ui.add(
-                            egui::Label::new(egui::RichText::new(display_text).monospace())
-                                .wrap()
-                                .selectable(true),
-                        );
-                        ui.add_space(6.0);
-                    }
+        let center_frame = egui::Frame::central_panel(&ctx.style())
+            .inner_margin(egui::Margin::symmetric(14.0, 10.0));
+        egui::CentralPanel::default()
+            .frame(center_frame)
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.strong("Transcript");
+                    ui.label(
+                        egui::RichText::new(format!("({msg_count})"))
+                            .small()
+                            .weak(),
+                    );
                 });
-        });
+                ui.add_space(4.0);
+                ui.separator();
+                ui.add_space(6.0);
+
+                egui::ScrollArea::vertical()
+                    .id_salt("transcript_scroll")
+                    .stick_to_bottom(true)
+                    .show(ui, |ui| {
+                        let messages = &self.active_conv().messages;
+                        if messages.is_empty() {
+                            ui.add_space(24.0);
+                            ui.vertical_centered(|ui| {
+                                ui.label(
+                                    egui::RichText::new(
+                                        "Select files or write an outline on the left, then press Send.",
+                                    )
+                                    .weak(),
+                                );
+                            });
+                        }
+
+                        for (i, msg) in messages.iter().enumerate() {
+                            let is_user = msg.role == "user";
+                            let card_fill = if is_user {
+                                pal.user_card_bg
+                            } else {
+                                pal.llm_card_bg
+                            };
+
+                            egui::Frame::none()
+                                .fill(card_fill)
+                                .stroke(egui::Stroke::new(1.0_f32, pal.card_stroke))
+                                .rounding(egui::Rounding::same(8.0))
+                                .inner_margin(egui::Margin::symmetric(12.0, 10.0))
+                                .show(ui, |ui| {
+                                    ui.set_min_width(ui.available_width());
+
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().button_padding = egui::vec2(8.0, 3.5);
+                                        match msg.role.as_str() {
+                                            "user" => theme::draw_role_pill(
+                                                ui,
+                                                "YOU",
+                                                pal.user_badge_bg,
+                                                pal.user_badge_fg,
+                                            ),
+                                            "assistant" => theme::draw_role_pill(
+                                                ui,
+                                                "LLM",
+                                                pal.llm_badge_bg,
+                                                pal.llm_badge_fg,
+                                            ),
+                                            other => theme::draw_role_pill(
+                                                ui,
+                                                &other.to_uppercase(),
+                                                pal.card_stroke,
+                                                ui.visuals().text_color(),
+                                            ),
+                                        }
+
+                                        if ui.button(egui::RichText::new("Copy").size(12.0)).clicked() {
+                                            ctx.copy_text(msg.content.clone());
+                                        }
+
+                                        if msg.role == "assistant" {
+                                            let directives = parse_directives(&msg.content);
+                                            if !directives.is_empty() {
+                                                if ui
+                                                    .add_enabled(
+                                                        !is_streaming && has_model,
+                                                        egui::Button::new(egui::RichText::new(format!(
+                                                            "Fulfill & Send ({})",
+                                                            directives.len()
+                                                        )).size(12.0)),
+                                                    )
+                                                    .on_hover_text(
+                                                        "Read requested files/dirs and send back to the LLM",
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    pending_fulfill_send =
+                                                        Some(directives.clone());
+                                                }
+                                                if ui
+                                                    .button(egui::RichText::new(format!(
+                                                        "Fulfill & Copy ({})",
+                                                        directives.len()
+                                                    )).size(12.0))
+                                                    .on_hover_text(
+                                                        "Read requested files/dirs and copy to clipboard",
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    pending_fulfill_copy = Some(directives);
+                                                }
+                                            }
+
+                                            let changes = parse_changes(&msg.content);
+                                            if !changes.is_empty() {
+                                                if ui
+                                                    .button(egui::RichText::new(format!(
+                                                        "Apply ({})",
+                                                        changes.len()
+                                                    )).size(12.0))
+                                                    .on_hover_text(
+                                                        "Preview and apply changes to project",
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    open_apply_preview = Some(changes.clone());
+                                                }
+
+                                                let writes: Vec<(&String, &String)> = changes
+                                                    .iter()
+                                                    .filter_map(|c| match c {
+                                                        CodeChange::Write { path, content } => {
+                                                            Some((path, content))
+                                                        }
+                                                        _ => None,
+                                                    })
+                                                    .collect();
+
+                                                for (path, content) in &writes {
+                                                    let fname = Path::new(path.as_str())
+                                                        .file_name()
+                                                        .and_then(|n| n.to_str())
+                                                        .unwrap_or("output.txt");
+                                                    let btn_label = if writes.len() == 1 {
+                                                        "Save As...".to_string()
+                                                    } else {
+                                                        format!("Save {fname}...")
+                                                    };
+                                                    if ui
+                                                        .button(egui::RichText::new(btn_label).size(12.0))
+                                                        .on_hover_text(format!(
+                                                            "Save {fname} to disk"
+                                                        ))
+                                                        .clicked()
+                                                    {
+                                                        pending_save_as = Some((
+                                                            fname.to_string(),
+                                                            (*content).clone(),
+                                                        ));
+                                                    }
+                                                }
+                                            }
+
+                                            if let Some(m) = &msg.metrics {
+                                                let s = m.format_summary();
+                                                if !s.is_empty() {
+                                                    ui.label(
+                                                        egui::RichText::new(s).small().weak(),
+                                                    );
+                                                }
+                                            }
+                                        }
+
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                if ui
+                                                    .add_enabled(
+                                                        !is_streaming,
+                                                        egui::Button::new(egui::RichText::new("×").size(12.0)),
+                                                    )
+                                                    .on_hover_text("Delete this message")
+                                                    .clicked()
+                                                {
+                                                    delete_msg_idx = Some(i);
+                                                }
+                                                if ui
+                                                    .add_enabled(
+                                                        !is_streaming,
+                                                        egui::Button::new(egui::RichText::new("Rewind").size(12.0)),
+                                                    )
+                                                    .on_hover_text(
+                                                        "Remove this message and all messages after it",
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    rewind_msg_idx = Some(i);
+                                                }
+                                            },
+                                        );
+                                    });
+
+                                    ui.add_space(6.0);
+
+                                    let display_text = if self.is_streaming
+                                        && i + 1 == msg_count
+                                        && msg.role == "assistant"
+                                        && msg.content.is_empty()
+                                    {
+                                        "(waiting for model...)"
+                                    } else {
+                                        msg.content.as_str()
+                                    };
+                                    ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(display_text).monospace(),
+                                        )
+                                        .wrap()
+                                        .selectable(true),
+                                    );
+                                });
+
+                            ui.add_space(8.0);
+                        }
+                    });
+            });
 
         // Handle manual directive fulfillment
         if let Some(directives) = pending_fulfill_send {
@@ -1773,16 +1829,8 @@ impl eframe::App for PromptBuilderApp {
                 .default_width(680.0)
                 .default_height(460.0)
                 .show(ctx, |ui| {
-                    let del_color = if dark_mode {
-                        egui::Color32::from_rgb(255, 130, 130)
-                    } else {
-                        egui::Color32::from_rgb(180, 20, 20)
-                    };
-                    let add_color = if dark_mode {
-                        egui::Color32::from_rgb(130, 235, 140)
-                    } else {
-                        egui::Color32::from_rgb(15, 135, 40)
-                    };
+                    let del_color = pal.danger;
+                    let add_color = pal.success;
 
                     egui::ScrollArea::vertical()
                         .max_height(360.0)
@@ -1892,10 +1940,14 @@ impl eframe::App for PromptBuilderApp {
                             close_apply = true;
                         }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui
-                                .add_enabled(!has_errors, egui::Button::new("Confirm Apply"))
-                                .clicked()
-                            {
+                            let apply_btn = egui::Button::new(
+                                egui::RichText::new("Confirm Apply")
+                                    .strong()
+                                    .color(egui::Color32::WHITE),
+                            )
+                            .fill(pal.accent)
+                            .stroke(egui::Stroke::NONE);
+                            if ui.add_enabled(!has_errors, apply_btn).clicked() {
                                 confirm_apply = true;
                             }
                             if has_errors {
@@ -1960,11 +2012,15 @@ impl eframe::App for PromptBuilderApp {
                             close_paste = true;
                         }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let add_btn = egui::Button::new(
+                                egui::RichText::new("Add to Transcript")
+                                    .strong()
+                                    .color(egui::Color32::WHITE),
+                            )
+                            .fill(pal.accent)
+                            .stroke(egui::Stroke::NONE);
                             if ui
-                                .add_enabled(
-                                    !modal.text.trim().is_empty(),
-                                    egui::Button::new("Add to Transcript"),
-                                )
+                                .add_enabled(!modal.text.trim().is_empty(), add_btn)
                                 .clicked()
                             {
                                 commit_paste = true;

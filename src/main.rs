@@ -3,6 +3,7 @@ mod config;
 mod directives;
 mod history;
 mod ollama;
+mod theme;
 mod tree;
 
 use eframe::egui;
@@ -12,7 +13,7 @@ pub const APP_VERSION: &str = "0.2";
 fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1320.0, 860.0])
+            .with_inner_size([1340.0, 880.0])
             .with_min_inner_size([880.0, 560.0]),
         ..Default::default()
     };
