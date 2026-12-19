@@ -1411,9 +1411,37 @@ impl eframe::App for PromptBuilderApp {
                 ui.separator();
                 ui.add_space(4.0);
 
-                // Project Files Header + Full-Width .gitignore-aware Tree
+                // Collapsible Project Files Header + Full-Width .gitignore-aware Tree
+                let mut tree_collapse =
+                    egui::collapsing_header::CollapsingState::load_with_default_open(
+                        ui.ctx(),
+                        ui.make_persistent_id("project_files_collapse"),
+                        true,
+                    );
+                let selected_file_count =
+                    self.selections.values().filter(|s| s.selected).count();
+
                 ui.horizontal(|ui| {
-                    ui.strong("Project Files");
+                    tree_collapse.show_toggle_button(
+                        ui,
+                        egui::collapsing_header::paint_default_icon,
+                    );
+                    if ui
+                        .add(
+                            egui::Label::new(egui::RichText::new("Project Files").strong())
+                                .sense(egui::Sense::click()),
+                        )
+                        .clicked()
+                    {
+                        tree_collapse.toggle(ui);
+                    }
+                    if selected_file_count > 0 {
+                        ui.label(
+                            egui::RichText::new(format!("({selected_file_count} selected)"))
+                                .small()
+                                .color(pal.accent),
+                        );
+                    }
                     if ui
                         .small_button("↻")
                         .on_hover_text("Rescan project folder (.gitignore respected)")
@@ -1430,25 +1458,34 @@ impl eframe::App for PromptBuilderApp {
                     }
                 });
 
-                egui::ScrollArea::vertical()
-                    .id_salt("file_tree_scroll")
-                    .auto_shrink([false, false])
-                    .max_height(250.0)
-                    .show(ui, |ui| {
-                        ui.set_min_width(ui.available_width());
-                        if self.project_root.is_some() {
-                            if self.file_tree.is_empty() {
-                                ui.label(egui::RichText::new("(empty folder)").weak());
+                let file_tree_open = tree_collapse.is_open();
+                tree_collapse.show_body_unindented(ui, |ui| {
+                    egui::ScrollArea::vertical()
+                        .id_salt("file_tree_scroll")
+                        .auto_shrink([false, false])
+                        .max_height(250.0)
+                        .show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            if self.project_root.is_some() {
+                                if self.file_tree.is_empty() {
+                                    ui.label(egui::RichText::new("(empty folder)").weak());
+                                } else {
+                                    Self::render_tree_nodes(
+                                        ui,
+                                        &self.file_tree,
+                                        &mut self.selections,
+                                    );
+                                }
                             } else {
-                                Self::render_tree_nodes(ui, &self.file_tree, &mut self.selections);
-                            }
-                        } else {
-                            ui.label(
-                                egui::RichText::new("Click 'Open Folder...' to browse a project.")
+                                ui.label(
+                                    egui::RichText::new(
+                                        "Click 'Open Folder...' to browse a project.",
+                                    )
                                     .weak(),
-                            );
-                        }
-                    });
+                                );
+                            }
+                        });
+                });
 
                 ui.add_space(4.0);
                 ui.separator();
@@ -1480,11 +1517,12 @@ impl eframe::App for PromptBuilderApp {
                 let mut indent_delta: Option<(usize, isize)> = None;
                 let mut move_focus: Option<usize> = None;
 
+                let outline_max_h = if file_tree_open { 210.0 } else { 440.0 };
                 let outline_area_w = ui.available_width();
                 egui::ScrollArea::vertical()
                     .id_salt("outline_scroll")
                     .auto_shrink([false, true])
-                    .max_height(210.0)
+                    .max_height(outline_max_h)
                     .show(ui, |ui| {
                         for idx in 0..self.outline.len() {
                             let indent = self.outline[idx].indent;
