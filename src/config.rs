@@ -41,6 +41,24 @@ pub const CODE_REVIEW_RULES: &str = "\
 pub const PLAIN_CHAT_RULES: &str = "\
 Be direct, concise, and accurate. Answer in plain text without extra filler.";
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub enum BackendKind {
+    #[default]
+    Ollama,
+    OpenAiCompat,
+}
+
+impl BackendKind {
+    pub const ALL: [BackendKind; 2] = [BackendKind::Ollama, BackendKind::OpenAiCompat];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            BackendKind::Ollama => "Ollama",
+            BackendKind::OpenAiCompat => "llamafile / OpenAI",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RulePreset {
     pub name: String,
@@ -160,6 +178,10 @@ impl ModelOptions {
     }
 }
 
+fn default_openai_url() -> String {
+    "http://127.0.0.1:8080".to_string()
+}
+
 fn default_keep_alive() -> String {
     "5m".to_string()
 }
@@ -178,7 +200,13 @@ fn default_active_preset() -> String {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
+    #[serde(default)]
+    pub backend: BackendKind,
     pub ollama_url: String,
+    #[serde(default = "default_openai_url")]
+    pub openai_url: String,
+    #[serde(default)]
+    pub api_key: String,
     pub selected_model: String,
     pub standing_rules: String,
     pub last_project_dir: Option<PathBuf>,
@@ -205,7 +233,10 @@ pub struct AppConfig {
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
+            backend: BackendKind::Ollama,
             ollama_url: "http://localhost:11434".to_string(),
+            openai_url: default_openai_url(),
+            api_key: String::new(),
             selected_model: String::new(),
             standing_rules: CODING_XML_RULES.to_string(),
             last_project_dir: None,
@@ -223,6 +254,20 @@ impl Default for AppConfig {
 }
 
 impl AppConfig {
+    pub fn active_url(&self) -> &str {
+        match self.backend {
+            BackendKind::Ollama => &self.ollama_url,
+            BackendKind::OpenAiCompat => &self.openai_url,
+        }
+    }
+
+    pub fn active_url_mut(&mut self) -> &mut String {
+        match self.backend {
+            BackendKind::Ollama => &mut self.ollama_url,
+            BackendKind::OpenAiCompat => &mut self.openai_url,
+        }
+    }
+
     fn config_path() -> Option<PathBuf> {
         dirs::config_dir().map(|d| d.join("promptbuilder").join("config.json"))
     }

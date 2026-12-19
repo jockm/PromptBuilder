@@ -1,5 +1,6 @@
 use crate::config::{
-    default_rule_presets, AppConfig, ModelOptions, RulePreset, ThinkMode, CODING_XML_RULES,
+    default_rule_presets, AppConfig, BackendKind, ModelOptions, RulePreset, ThinkMode,
+    CODING_XML_RULES,
 };
 use crate::directives::{
     apply_changes_with_undo, build_preview, execute_directives, format_file_block, parse_changes,
@@ -94,6 +95,7 @@ pub struct PromptBuilderApp {
     rt: tokio::runtime::Runtime,
     config: AppConfig,
     ui_initialized: bool,
+    show_api_key: bool,
     models: Vec<String>,
     running_models: Vec<RunningModel>,
     last_ps_poll: Instant,
@@ -154,6 +156,7 @@ impl PromptBuilderApp {
             rt,
             config,
             ui_initialized: false,
+            show_api_key: false,
             models: Vec::new(),
             running_models: Vec::new(),
             last_ps_poll: Instant::now(),
@@ -260,14 +263,16 @@ impl PromptBuilderApp {
     }
 
     fn refresh_models(&mut self, ctx: Option<&egui::Context>) {
-        let url = self.config.ollama_url.clone();
+        let backend = self.config.backend;
+        let url = self.config.active_url().to_string();
+        let api_key = self.config.api_key.clone();
         let tx = self.tx.clone();
         let ctx_clone = ctx.cloned();
         self.is_loading_models = true;
         self.status = format!("Fetching models from {url}...");
 
         self.rt.spawn(async move {
-            let res = fetch_models(&url).await;
+            let res = fetch_models(backend, &url, &api_key).await;
             let _ = tx.send(WorkerEvent::ModelsLoaded(res));
             if let Some(c) = ctx_clone {
                 c.request_repaint();
@@ -277,12 +282,14 @@ impl PromptBuilderApp {
 
     fn refresh_ps(&mut self, ctx: Option<&egui::Context>) {
         self.last_ps_poll = Instant::now();
-        let url = self.config.ollama_url.clone();
+        let backend = self.config.backend;
+        let url = self.config.active_url().to_string();
+        let api_key = self.config.api_key.clone();
         let tx = self.tx.clone();
         let ctx_clone = ctx.cloned();
 
         self.rt.spawn(async move {
-            let res = fetch_ps(&url).await;
+            let res = fetch_ps(backend, &url, &api_key).await;
             let _ = tx.send(WorkerEvent::PsLoaded(res));
             if let Some(c) = ctx_clone {
                 c.request_repaint();
@@ -291,17 +298,18 @@ impl PromptBuilderApp {
     }
 
     fn trigger_unload(&mut self, ctx: &egui::Context) {
-        if self.config.selected_model.is_empty() {
+        if self.config.backend != BackendKind::Ollama || self.config.selected_model.is_empty() {
             return;
         }
         let url = self.config.ollama_url.clone();
+        let api_key = self.config.api_key.clone();
         let model = self.config.selected_model.clone();
         let tx = self.tx.clone();
         let ctx_clone = ctx.clone();
         self.status = format!("Unloading {model}...");
 
         self.rt.spawn(async move {
-            let res = unload_model(&url, &model).await.map(|()| model);
+            let res = unload_model(&url, &api_key, &model).await.map(|()| model);
             let _ = tx.send(WorkerEvent::ModelUnloaded(res));
             ctx_clone.request_repaint();
         });
@@ -412,7 +420,7 @@ impl PromptBuilderApp {
         });
         self.save_active_conv();
         self.clear_composer();
-        self.send_to_ollama(ctx);
+        self.send_to_backend(ctx);
     }
 
     fn stop_streaming(&mut self) {
@@ -437,7 +445,7 @@ impl PromptBuilderApp {
         self.status = "Stopped by user (connection closed)".to_string();
     }
 
-    fn send_to_ollama(&mut self, ctx: &egui::Context) {
+    fn send_to_backend(&mut self, ctx: &egui::Context) {
         if self.config.selected_model.is_empty() {
             self.status = "Error: Select a model first.".to_string();
             return;
@@ -462,7 +470,9 @@ impl PromptBuilderApp {
         self.active_request_id = self.active_request_id.wrapping_add(1);
         let req_id = self.active_request_id;
 
-        let url = self.config.ollama_url.clone();
+        let backend = self.config.backend;
+        let url = self.config.active_url().to_string();
+        let api_key = self.config.api_key.clone();
         let model = self.config.selected_model.clone();
         let keep_alive = self.config.keep_alive.clone();
         let opts = self.config.model_options.clone();
@@ -473,10 +483,19 @@ impl PromptBuilderApp {
         self.status = format!("Waiting for {model} at {url}...");
 
         let join = self.rt.spawn(async move {
-            let res = stream_chat(&url, &model, &keep_alive, &opts, &messages, |token| {
-                let _ = tx.send(WorkerEvent::ChatToken(req_id, token));
-                ctx_clone.request_repaint();
-            })
+            let res = stream_chat(
+                backend,
+                &url,
+                &api_key,
+                &model,
+                &keep_alive,
+                &opts,
+                &messages,
+                |token| {
+                    let _ = tx.send(WorkerEvent::ChatToken(req_id, token));
+                    ctx_clone.request_repaint();
+                },
+            )
             .await;
             match res {
                 Ok(metrics) => {
@@ -508,7 +527,7 @@ impl PromptBuilderApp {
                 }
                 WorkerEvent::ModelsLoaded(Err(e)) => {
                     self.is_loading_models = false;
-                    self.status = format!("Ollama error: {e}");
+                    self.status = format!("Backend error: {e}");
                 }
                 WorkerEvent::PsLoaded(Ok(running)) => {
                     self.running_models = running;
@@ -602,7 +621,7 @@ impl PromptBuilderApp {
             metrics: None,
         });
         self.save_active_conv();
-        self.send_to_ollama(ctx);
+        self.send_to_backend(ctx);
     }
 
     fn render_tree_nodes(
@@ -680,12 +699,31 @@ impl eframe::App for PromptBuilderApp {
             }
         }
 
+        let is_ollama = self.config.backend == BackendKind::Ollama;
+
         // Top Header Bar
         egui::TopBottomPanel::top("header").show(ctx, |ui| {
             ui.horizontal_wrapped(|ui| {
-                ui.label("Ollama:");
+                // Backend switcher
+                let prev_backend = self.config.backend;
+                egui::ComboBox::from_id_salt("backend_selector")
+                    .width(120.0)
+                    .selected_text(self.config.backend.label())
+                    .show_ui(ui, |ui| {
+                        for kind in BackendKind::ALL {
+                            ui.selectable_value(&mut self.config.backend, kind, kind.label());
+                        }
+                    });
+                if self.config.backend != prev_backend {
+                    self.config.save();
+                    self.models.clear();
+                    self.running_models.clear();
+                    self.refresh_models(Some(ctx));
+                    self.refresh_ps(Some(ctx));
+                }
+
                 let url_resp = ui.add(
-                    egui::TextEdit::singleline(&mut self.config.ollama_url).desired_width(175.0),
+                    egui::TextEdit::singleline(self.config.active_url_mut()).desired_width(175.0),
                 );
                 if url_resp.lost_focus() {
                     self.config.save();
@@ -715,12 +753,17 @@ impl eframe::App for PromptBuilderApp {
                     self.config.save();
                 }
 
+                let unload_tip = if is_ollama {
+                    "Immediately unload selected model from RAM/VRAM"
+                } else {
+                    "Unload is only supported on Ollama (llamafile manages its own model process)"
+                };
                 if ui
                     .add_enabled(
-                        !self.is_streaming && !self.config.selected_model.is_empty(),
+                        is_ollama && !self.is_streaming && !self.config.selected_model.is_empty(),
                         egui::Button::new("Unload"),
                     )
-                    .on_hover_text("Immediately unload selected model from RAM/VRAM")
+                    .on_hover_text(unload_tip)
                     .clicked()
                 {
                     self.trigger_unload(ctx);
@@ -789,11 +832,17 @@ impl eframe::App for PromptBuilderApp {
                 }
             });
 
-            // Live /api/ps status strip
+            // Live /api/ps (Ollama) or /props / /health (llamafile) status strip + optional API Key
             ui.horizontal(|ui| {
-                ui.label(egui::RichText::new("Loaded:").small().strong());
+                let status_label = if is_ollama { "Loaded:" } else { "Server:" };
+                ui.label(egui::RichText::new(status_label).small().strong());
                 if self.running_models.is_empty() {
-                    ui.label(egui::RichText::new("(none in memory)").small().weak());
+                    let empty_msg = if is_ollama {
+                        "(none in memory)"
+                    } else {
+                        "(not reachable)"
+                    };
+                    ui.label(egui::RichText::new(empty_msg).small().weak());
                 } else {
                     let badges: Vec<String> =
                         self.running_models.iter().map(|m| m.format_badge()).collect();
@@ -801,11 +850,38 @@ impl eframe::App for PromptBuilderApp {
                 }
                 if ui
                     .small_button("↻")
-                    .on_hover_text("Refresh /api/ps status")
+                    .on_hover_text("Refresh server status")
                     .clicked()
                 {
                     self.refresh_ps(Some(ctx));
                 }
+
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let toggle_lbl = if self.show_api_key { "Hide" } else { "Show" };
+                    if ui
+                        .small_button(toggle_lbl)
+                        .on_hover_text("Show or mask API key")
+                        .clicked()
+                    {
+                        self.show_api_key = !self.show_api_key;
+                    }
+                    let key_resp = ui
+                        .add(
+                            egui::TextEdit::singleline(&mut self.config.api_key)
+                                .password(!self.show_api_key)
+                                .desired_width(150.0)
+                                .hint_text("optional Bearer key"),
+                        )
+                        .on_hover_text("Sent as Authorization: Bearer <key> when non-empty (saved in config.json)");
+                    if key_resp.lost_focus() {
+                        self.config.save();
+                        if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                            self.refresh_models(Some(ctx));
+                            self.refresh_ps(Some(ctx));
+                        }
+                    }
+                    ui.label(egui::RichText::new("API Key:").small().weak());
+                });
             });
         });
 
@@ -813,6 +889,7 @@ impl eframe::App for PromptBuilderApp {
         egui::TopBottomPanel::bottom("status_bar").show(ctx, |ui| {
             ui.horizontal(|ui| {
                 let is_err = self.status.starts_with("Error")
+                    || self.status.starts_with("Backend error")
                     || self.status.starts_with("Ollama error")
                     || self.status.starts_with("Apply failed")
                     || self.status.starts_with("Save failed")
@@ -1032,58 +1109,62 @@ impl eframe::App for PromptBuilderApp {
                     .show(ui, |ui| {
                         let mut changed = false;
 
-                        ui.horizontal(|ui| {
-                            ui.label("Context (num_ctx):");
-                            let ctx_label = match self.config.model_options.num_ctx {
-                                None => "Default".to_string(),
-                                Some(n) => format!("{n}"),
-                            };
-                            let prev = self.config.model_options.num_ctx;
-                            egui::ComboBox::from_id_salt("num_ctx_selector")
-                                .width(90.0)
-                                .selected_text(ctx_label)
-                                .show_ui(ui, |ui| {
-                                    for opt in [
-                                        None,
-                                        Some(4096),
-                                        Some(8192),
-                                        Some(16384),
-                                        Some(32768),
-                                        Some(65536),
-                                    ] {
-                                        let lbl = match opt {
-                                            None => "Default".to_string(),
-                                            Some(n) => format!("{n}"),
-                                        };
-                                        ui.selectable_value(
-                                            &mut self.config.model_options.num_ctx,
-                                            opt,
-                                            lbl,
-                                        );
-                                    }
-                                });
-                            if self.config.model_options.num_ctx != prev {
-                                changed = true;
-                            }
+                        ui.add_enabled_ui(is_ollama, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label("Context (num_ctx):")
+                                    .on_disabled_hover_text("Set context size via llamafile launch flags (-c)");
+                                let ctx_label = match self.config.model_options.num_ctx {
+                                    None => "Default".to_string(),
+                                    Some(n) => format!("{n}"),
+                                };
+                                let prev = self.config.model_options.num_ctx;
+                                egui::ComboBox::from_id_salt("num_ctx_selector")
+                                    .width(90.0)
+                                    .selected_text(ctx_label)
+                                    .show_ui(ui, |ui| {
+                                        for opt in [
+                                            None,
+                                            Some(4096),
+                                            Some(8192),
+                                            Some(16384),
+                                            Some(32768),
+                                            Some(65536),
+                                        ] {
+                                            let lbl = match opt {
+                                                None => "Default".to_string(),
+                                                Some(n) => format!("{n}"),
+                                            };
+                                            ui.selectable_value(
+                                                &mut self.config.model_options.num_ctx,
+                                                opt,
+                                                lbl,
+                                            );
+                                        }
+                                    });
+                                if self.config.model_options.num_ctx != prev {
+                                    changed = true;
+                                }
 
-                            ui.separator();
-                            ui.label("Think:");
-                            let prev_think = self.config.model_options.think;
-                            egui::ComboBox::from_id_salt("think_selector")
-                                .width(75.0)
-                                .selected_text(self.config.model_options.think.label())
-                                .show_ui(ui, |ui| {
-                                    for mode in ThinkMode::ALL {
-                                        ui.selectable_value(
-                                            &mut self.config.model_options.think,
-                                            mode,
-                                            mode.label(),
-                                        );
-                                    }
-                                });
-                            if self.config.model_options.think != prev_think {
-                                changed = true;
-                            }
+                                ui.separator();
+                                ui.label("Think:")
+                                    .on_disabled_hover_text("Ollama-only think toggle");
+                                let prev_think = self.config.model_options.think;
+                                egui::ComboBox::from_id_salt("think_selector")
+                                    .width(75.0)
+                                    .selected_text(self.config.model_options.think.label())
+                                    .show_ui(ui, |ui| {
+                                        for mode in ThinkMode::ALL {
+                                            ui.selectable_value(
+                                                &mut self.config.model_options.think,
+                                                mode,
+                                                mode.label(),
+                                            );
+                                        }
+                                    });
+                                if self.config.model_options.think != prev_think {
+                                    changed = true;
+                                }
+                            });
                         });
 
                         ui.horizontal(|ui| {
@@ -1442,7 +1523,7 @@ impl eframe::App for PromptBuilderApp {
                         if ui
                             .checkbox(&mut self.config.auto_fetch, "Auto-fetch")
                             .on_hover_text(
-                                "Automatically fulfill <file> / <list> requests and send back to Ollama; uncheck to approve manually",
+                                "Automatically fulfill <file> / <list> requests and send back to the LLM; uncheck to approve manually",
                             )
                             .changed()
                         {
@@ -1517,7 +1598,7 @@ impl eframe::App for PromptBuilderApp {
                                             .small(),
                                         )
                                         .on_hover_text(
-                                            "Read requested files/dirs and send back to Ollama",
+                                            "Read requested files/dirs and send back to the LLM",
                                         )
                                         .clicked()
                                     {
@@ -1642,7 +1723,7 @@ impl eframe::App for PromptBuilderApp {
                     metrics: None,
                 });
                 self.save_active_conv();
-                self.send_to_ollama(ctx);
+                self.send_to_backend(ctx);
             } else {
                 self.status = "Error: Open a project folder before fulfilling requests.".to_string();
             }
