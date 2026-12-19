@@ -94,7 +94,12 @@ fn insert_path(
 }
 
 fn sort_tree(nodes: &mut Vec<TreeNode>) {
-    nodes.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then_with(|| a.name.cmp(&b.name)));
+    nodes.sort_by(|a, b| {
+        b.is_dir
+            .cmp(&a.is_dir)
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+            .then_with(|| a.name.cmp(&b.name))
+    });
     for node in nodes.iter_mut() {
         if node.is_dir {
             sort_tree(&mut node.children);
