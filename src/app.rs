@@ -58,6 +58,37 @@ struct PasteModalState {
     include_current_prompt: bool,
 }
 
+fn split_thinking(content: &str) -> (Vec<String>, String, bool) {
+    let mut thinking = Vec::new();
+    let mut visible = String::new();
+    let mut rest = content;
+    let mut unclosed = false;
+
+    while let Some(start) = rest.find("<think>") {
+        visible.push_str(&rest[..start]);
+        let after_open = &rest[start + "<think>".len()..];
+        if let Some(end) = after_open.find("</think>") {
+            let block = after_open[..end].trim();
+            if !block.is_empty() {
+                thinking.push(block.to_string());
+            }
+            rest = &after_open[end + "</think>".len()..];
+        } else {
+            let block = after_open.trim();
+            if !block.is_empty() {
+                thinking.push(block.to_string());
+            }
+            unclosed = true;
+            rest = "";
+            break;
+        }
+    }
+
+    visible.push_str(rest);
+    let cleaned_visible = visible.trim_start_matches(['\r', '\n']).to_string();
+    (thinking, cleaned_visible, unclosed)
+}
+
 pub struct PromptBuilderApp {
     rt: tokio::runtime::Runtime,
     config: AppConfig,
@@ -1767,7 +1798,19 @@ impl eframe::App for PromptBuilderApp {
                             .small()
                             .weak(),
                     );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .checkbox(&mut self.config.hide_thinking, "Hide Thinking")
+                            .on_hover_text(
+                                "Collapse <think>...</think> reasoning blocks in assistant replies",
+                            )
+                            .changed()
+                        {
+                            self.config.save();
+                        }
+                    });
                 });
+                let hide_thinking = self.config.hide_thinking;
                 ui.add_space(4.0);
                 ui.separator();
                 ui.add_space(6.0);
@@ -1776,6 +1819,7 @@ impl eframe::App for PromptBuilderApp {
                     .id_salt("transcript_scroll")
                     .stick_to_bottom(true)
                     .show(ui, |ui| {
+                        let conv_id = self.active_conv().id.clone();
                         let messages = &self.active_conv().messages;
                         if messages.is_empty() {
                             ui.add_space(24.0);
@@ -1791,6 +1835,15 @@ impl eframe::App for PromptBuilderApp {
 
                         for (i, msg) in messages.iter().enumerate() {
                             let is_user = msg.role == "user";
+                            let (thinking_blocks, visible_body, thinking_unclosed) =
+                                if !is_user && hide_thinking && msg.content.contains("<think>") {
+                                    split_thinking(&msg.content)
+                                } else {
+                                    (Vec::new(), String::new(), false)
+                                };
+                            let has_hidden_thinking = !is_user
+                                && hide_thinking
+                                && (!thinking_blocks.is_empty() || thinking_unclosed);
                             let card_fill = if is_user {
                                 pal.user_card_bg
                             } else {
@@ -1829,7 +1882,12 @@ impl eframe::App for PromptBuilderApp {
                                         }
 
                                         if ui.button(egui::RichText::new("Copy").size(12.0)).clicked() {
-                                            ctx.copy_text(msg.content.clone());
+                                            let to_copy = if has_hidden_thinking && !visible_body.is_empty() {
+                                                visible_body.clone()
+                                            } else {
+                                                msg.content.clone()
+                                            };
+                                            ctx.copy_text(to_copy);
                                         }
 
                                         if msg.role == "assistant" {
@@ -1956,12 +2014,58 @@ impl eframe::App for PromptBuilderApp {
 
                                     ui.add_space(6.0);
 
+                                    if has_hidden_thinking {
+                                        let thinking_text = thinking_blocks.join("\n\n---\n\n");
+                                        let header_label = if thinking_unclosed
+                                            && is_streaming
+                                            && i + 1 == msg_count
+                                        {
+                                            "Thinking...".to_string()
+                                        } else {
+                                            let approx_t = (thinking_text.len() / 4).max(1);
+                                            format!("Thinking (~{approx_t}t)")
+                                        };
+                                        egui::CollapsingHeader::new(
+                                            egui::RichText::new(header_label).small().weak(),
+                                        )
+                                        .id_salt(("thinking_disclosure", conv_id.as_str(), i))
+                                        .default_open(false)
+                                        .show(ui, |ui| {
+                                            ui.add(
+                                                egui::Label::new(
+                                                    egui::RichText::new(&thinking_text)
+                                                        .monospace()
+                                                        .small()
+                                                        .weak(),
+                                                )
+                                                .wrap()
+                                                .selectable(true),
+                                            );
+                                        });
+                                        if !visible_body.is_empty() {
+                                            ui.add_space(4.0);
+                                        }
+                                    }
+
                                     let display_text = if self.is_streaming
                                         && i + 1 == msg_count
                                         && msg.role == "assistant"
                                         && msg.content.is_empty()
                                     {
                                         "(waiting for model...)"
+                                    } else if has_hidden_thinking {
+                                        if visible_body.is_empty() {
+                                            if thinking_unclosed
+                                                && is_streaming
+                                                && i + 1 == msg_count
+                                            {
+                                                "(thinking...)"
+                                            } else {
+                                                "(thinking hidden)"
+                                            }
+                                        } else {
+                                            visible_body.as_str()
+                                        }
                                     } else {
                                         msg.content.as_str()
                                     };
