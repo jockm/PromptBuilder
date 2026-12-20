@@ -9,6 +9,7 @@ use crate::directives::{
 };
 use crate::history::Conversation;
 use crate::markdown;
+use crate::runner;
 use crate::ollama::{
     fetch_models, fetch_ps, stream_chat, unload_model, ChatMessage, MessageMetrics, RunningModel,
 };
@@ -1167,6 +1168,35 @@ impl eframe::App for PromptBuilderApp {
                 ));
             }
         }
+        if let Some(act) = ctx.data_mut(|d| {
+            let id = egui::Id::new("pending_run_card_action");
+            let v = d.get_temp::<RunCardAction>(id);
+            if v.is_some() {
+                d.remove::<RunCardAction>(id);
+            }
+            v
+        }) {
+            match act {
+                RunCardAction::Insert(xml) => {
+                    if self.outline.len() == 1 && self.outline[0].text.trim().is_empty() {
+                        self.outline[0].text = xml;
+                        self.focus_outline_idx = Some(0);
+                    } else {
+                        self.outline.push(OutlineItem { indent: 0, text: xml });
+                        self.focus_outline_idx = Some(self.outline.len() - 1);
+                    }
+                    self.status = "Inserted <output> into prompt outline.".to_string();
+                }
+                RunCardAction::Send(xml) => {
+                    if !self.is_streaming {
+                        self.auto_fetch_count = 0;
+                        self.active_conv_mut().messages.push(ChatMessage { role: "user".to_string(), content: xml, metrics: None });
+                        self.save_active_conv();
+                        self.send_to_backend(ctx);
+                    }
+                }
+            }
+        }
         let max_left_width = (ctx.screen_rect().width() - 280.0).max(360.0);
         let left_frame = egui::Frame::side_top_panel(&ctx.style())
             .inner_margin(egui::Margin::symmetric(12.0, 10.0));
@@ -1850,6 +1880,8 @@ impl eframe::App for PromptBuilderApp {
                 let hide_thinking = self.config.hide_thinking;
                 let global_markdown = self.config.render_markdown;
                 let syntax_highlight = self.config.syntax_highlight;
+                let active_root = self.project_root.clone();
+                let can_send_output = !self.is_streaming;
                 ui.add_space(4.0);
                 ui.separator();
                 ui.add_space(6.0);
@@ -2136,6 +2168,18 @@ impl eframe::App for PromptBuilderApp {
                                                 .wrap()
                                                 .selectable(true),
                                         );
+                                    }
+                                    if !is_user && !is_placeholder {
+                                        if let Some(act) = render_run_cards(
+                                            ui,
+                                            conv_id.as_str(),
+                                            i,
+                                            display_text,
+                                            active_root.as_deref(),
+                                            can_send_output,
+                                        ) {
+                                            ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("pending_run_card_action"), act));
+                                        }
                                     }
                                 });
 
@@ -2452,4 +2496,298 @@ impl eframe::App for PromptBuilderApp {
             }
         }
     }
+}
+
+#[derive(Clone)]
+enum RunCardAction {
+    Insert(String),
+    Send(String),
+}
+
+#[derive(Clone)]
+struct RunCardState {
+    command: String,
+    prune: runner::PruneConfig,
+    running: Option<runner::RunningCommand>,
+    outcome: Option<runner::RunOutcome>,
+}
+
+fn render_run_cards(
+    ui: &mut egui::Ui,
+    conv_id: &str,
+    msg_idx: usize,
+    text: &str,
+    project_root: Option<&std::path::Path>,
+    can_send: bool,
+) -> Option<RunCardAction> {
+    let requests = crate::directives::parse_run_requests(text);
+    if requests.is_empty() {
+        return None;
+    }
+
+    let mut action: Option<RunCardAction> = None;
+
+    for (req_idx, req) in requests.into_iter().enumerate() {
+        let state_id = egui::Id::new(("run_card_state", conv_id, msg_idx, req_idx));
+        let mut state = ui.ctx().data_mut(|d| {
+            d.get_temp_mut_or_insert_with(state_id, || RunCardState {
+                command: req.command.clone(),
+                prune: runner::PruneConfig::from_hint(req.after.as_deref(), req.lines),
+                running: None,
+                outcome: None,
+            })
+            .clone()
+        });
+
+        // Poll active command if running
+        if let Some(ref handle) = state.running {
+            if let Some(done) = handle.outcome() {
+                state.outcome = Some(done);
+                state.running = None;
+            }
+        }
+
+        let is_running = state.running.is_some();
+        let visuals = ui.visuals().clone();
+
+        ui.add_space(4.0);
+        egui::Frame::none()
+            .fill(visuals.faint_bg_color)
+            .stroke(visuals.widgets.noninteractive.bg_stroke)
+            .rounding(egui::Rounding::same(6.0))
+            .inner_margin(egui::Margin::symmetric(10.0, 8.0))
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+
+                // Header row: label + Run/Kill button
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new("Run Command").strong().size(12.5));
+                    if let Some(root) = project_root {
+                        ui.label(
+                            egui::RichText::new(format!("({})", root.display()))
+                                .small()
+                                .weak(),
+                        );
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if is_running {
+                            if ui.button("Kill").clicked() {
+                                if let Some(ref handle) = state.running {
+                                    handle.kill();
+                                }
+                            }
+                            ui.spinner();
+                        } else {
+                            let can_run = project_root.is_some() && !state.command.trim().is_empty();
+                            let btn = ui
+                                .add_enabled(can_run, egui::Button::new("Run"))
+                                .on_disabled_hover_text("Open a project folder first to run commands");
+                            if btn.clicked() {
+                                if let Some(root) = project_root {
+                                    state.outcome = None;
+                                    state.running = Some(runner::spawn_command(
+                                        state.command.clone(),
+                                        root.to_path_buf(),
+                                        Some(ui.ctx().clone()),
+                                    ));
+                                }
+                            }
+                        }
+                    });
+                });
+
+                ui.add_space(4.0);
+
+                // Editable command/script box
+                let line_count = state.command.lines().count().clamp(1, 6);
+                ui.add_enabled(
+                    !is_running,
+                    egui::TextEdit::multiline(&mut state.command)
+                        .font(egui::TextStyle::Monospace)
+                        .desired_rows(line_count)
+                        .desired_width(f32::INFINITY),
+                );
+
+                // Live output while running
+                if let Some(ref handle) = state.running {
+                    let live = handle.live_output();
+                    if !live.is_empty() {
+                        ui.add_space(4.0);
+                        let tail = runner::prune_output(&live, &runner::PruneConfig::default());
+                        egui::ScrollArea::vertical()
+                            .id_salt(("run_live_out", conv_id, msg_idx, req_idx))
+                            .max_height(140.0)
+                            .stick_to_bottom(true)
+                            .show(ui, |ui| {
+                                ui.add(
+                                    egui::Label::new(egui::RichText::new(&tail.text).monospace().size(12.0))
+                                        .wrap()
+                                        .selectable(true),
+                                );
+                            });
+                    }
+                }
+
+                // Completed output + pruning controls + Send/Insert/Copy
+                if let Some(ref outcome) = state.outcome {
+                    ui.add_space(6.0);
+                    ui.separator();
+                    ui.add_space(4.0);
+
+                    if let Some(ref err) = outcome.error {
+                        ui.colored_label(egui::Color32::LIGHT_RED, err);
+                    }
+
+                    let pruned = runner::prune_output(&outcome.output, &state.prune);
+
+                    // Status + line count row
+                    ui.horizontal_wrapped(|ui| {
+                        let (badge, color) = if outcome.killed {
+                            ("killed".to_string(), egui::Color32::LIGHT_RED)
+                        } else if outcome.exit_code == Some(0) {
+                            ("exit 0".to_string(), egui::Color32::from_rgb(80, 200, 120))
+                        } else {
+                            (
+                                format!(
+                                    "exit {}",
+                                    outcome
+                                        .exit_code
+                                        .map(|c| c.to_string())
+                                        .unwrap_or_else(|| "?".to_string())
+                                ),
+                                egui::Color32::LIGHT_RED,
+                            )
+                        };
+                        ui.colored_label(color, egui::RichText::new(badge).strong().monospace().size(12.0));
+                        ui.label(
+                            egui::RichText::new(format!("{} ms", outcome.duration_ms))
+                                .small()
+                                .weak(),
+                        );
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "· showing {}/{} lines",
+                                pruned.shown_lines, pruned.total_lines
+                            ))
+                            .small()
+                            .weak(),
+                        );
+                        if state.prune.mode == runner::PruneMode::AfterMatch
+                            && !state.prune.search.trim().is_empty()
+                        {
+                            ui.label(
+                                egui::RichText::new(format!("({} matches)", pruned.match_count))
+                                    .small()
+                                    .weak(),
+                            );
+                        }
+                        if outcome.truncated_capture {
+                            ui.colored_label(
+                                egui::Color32::YELLOW,
+                                egui::RichText::new("(capture capped at 2 MB)").small(),
+                            );
+                        }
+                    });
+
+                    // Pruning controls row
+                    ui.horizontal_wrapped(|ui| {
+                        egui::ComboBox::from_id_salt(("run_prune_mode", conv_id, msg_idx, req_idx))
+                            .selected_text(state.prune.mode.label())
+                            .width(96.0)
+                            .show_ui(ui, |ui| {
+                                for m in [
+                                    runner::PruneMode::Tail,
+                                    runner::PruneMode::Head,
+                                    runner::PruneMode::AfterMatch,
+                                    runner::PruneMode::Full,
+                                ] {
+                                    ui.selectable_value(&mut state.prune.mode, m, m.label());
+                                }
+                            });
+
+                        if state.prune.mode != runner::PruneMode::Full {
+                            ui.label(egui::RichText::new("Lines:").small());
+                            ui.add(
+                                egui::DragValue::new(&mut state.prune.lines)
+                                    .range(1..=5000)
+                                    .speed(1),
+                            );
+                        }
+
+                        if state.prune.mode == runner::PruneMode::AfterMatch {
+                            ui.label(egui::RichText::new("Match:").small());
+                            ui.add(
+                                egui::TextEdit::singleline(&mut state.prune.search)
+                                    .desired_width(140.0)
+                                    .hint_text("search string..."),
+                            );
+                            ui.checkbox(&mut state.prune.case_insensitive, "Ignore case");
+                        }
+                    });
+
+                    ui.add_space(4.0);
+
+                    // Pruned output preview
+                    egui::Frame::none()
+                        .fill(visuals.code_bg_color)
+                        .stroke(visuals.widgets.noninteractive.bg_stroke)
+                        .rounding(egui::Rounding::same(4.0))
+                        .inner_margin(egui::Margin::symmetric(8.0, 6.0))
+                        .show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            let preview_text = if pruned.text.is_empty() {
+                                "(no matching output)"
+                            } else {
+                                pruned.text.as_str()
+                            };
+                            egui::ScrollArea::vertical()
+                                .id_salt(("run_final_out", conv_id, msg_idx, req_idx))
+                                .max_height(180.0)
+                                .show(ui, |ui| {
+                                    ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(preview_text).monospace().size(12.0),
+                                        )
+                                        .wrap()
+                                        .selectable(true),
+                                    );
+                                });
+                        });
+
+                    ui.add_space(6.0);
+
+                    // Action buttons: Send Output, Insert, Copy
+                    ui.horizontal(|ui| {
+                        let xml = runner::format_output_xml(
+                            &state.command,
+                            outcome.exit_code,
+                            outcome.killed,
+                            &pruned,
+                            &state.prune,
+                        );
+                        if ui
+                            .add_enabled(can_send, egui::Button::new("Send Output"))
+                            .on_hover_text("Send pruned <output> block directly to the model")
+                            .clicked()
+                        {
+                            action = Some(RunCardAction::Send(xml.clone()));
+                        }
+                        if ui
+                            .button("Insert")
+                            .on_hover_text("Insert <output> block into the prompt outline to edit before sending")
+                            .clicked()
+                        {
+                            action = Some(RunCardAction::Insert(xml.clone()));
+                        }
+                        if ui.button("Copy").clicked() {
+                            ui.ctx().copy_text(xml);
+                        }
+                    });
+                }
+            });
+
+        ui.ctx().data_mut(|d| d.insert_temp(state_id, state));
+    }
+
+    action
 }
