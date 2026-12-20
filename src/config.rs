@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
 
-pub const CURRENT_RULES_VERSION: u32 = 7;
+pub const CURRENT_RULES_VERSION: u32 = 8;
 
 pub const CODING_XML_RULES: &str = "\
 <rules>
@@ -27,7 +27,7 @@ pub const CODING_XML_RULES: &str = "\
    <write path=\"relative/path\">
    full file content
    </write>
-- To request command or script execution in the project root, emit a <run> block (single command or multi-line shell script). Do not add piping just to truncate output; optionally include `after=\"...\"` and `lines=\"N\"` attributes to hint which lines to keep:
+- To run a command or shell script on the user\'s machine (in the project root), emit a <run> block. The user\'s app will show a Run button for approval and return the result in an <output> tag. Do not pipe output just to truncate it; optionally include `after=\"...\"` and `lines=\"N\"` attributes to hint which lines to keep:
   <run>cargo test</run>
   <run after=\"test result:\" lines=\"20\">cargo test</run>
 6. Be terse. Output only requested code or direct answers. Never repeat unchanged code.
