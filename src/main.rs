@@ -4,15 +4,15 @@ mod directives;
 mod highlight;
 mod history;
 mod markdown;
-mod runner;
 mod ollama;
+mod runner;
 mod secrets;
 mod theme;
 mod tree;
 
 use eframe::egui;
 
-pub const APP_VERSION: &str = "0.2";
+pub const APP_VERSION: &str = "0.3";
 
 fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {

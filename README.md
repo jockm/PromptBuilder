@@ -2,6 +2,10 @@
 
 A lightweight, native Rust (`egui`) desktop workbench for building structured LLM prompts from a local codebase, streaming responses from **Ollama** or **llamafile / OpenAI-compatible** servers, executing approved commands with live output pruning, and applying code changes safely with diff previews and undo.
 
+## Screenshot 
+
+![App Screenshot](screenshots/screenshot.png)
+
 ## Features
 
 ### Backends & Authentication
