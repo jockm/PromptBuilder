@@ -12,6 +12,7 @@ use crate::ollama::{
     fetch_models, fetch_ps, stream_chat, unload_model, ChatMessage, MessageMetrics, RunningModel,
 };
 use crate::secrets;
+use crate::markdown;
 use crate::theme;
 use crate::tree::TreeNode;
 use eframe::egui;
@@ -1808,9 +1809,19 @@ impl eframe::App for PromptBuilderApp {
                         {
                             self.config.save();
                         }
+                        if ui
+                            .checkbox(&mut self.config.render_markdown, "Markdown")
+                            .on_hover_text(
+                                "Render assistant replies as formatted Markdown (uncheck for Raw view)",
+                            )
+                            .changed()
+                        {
+                            self.config.save();
+                        }
                     });
                 });
                 let hide_thinking = self.config.hide_thinking;
+                let global_markdown = self.config.render_markdown;
                 ui.add_space(4.0);
                 ui.separator();
                 ui.add_space(6.0);
@@ -1881,6 +1892,19 @@ impl eframe::App for PromptBuilderApp {
                                             ),
                                         }
 
+                                        let raw_id = egui::Id::new(("msg_raw_override", conv_id.as_str(), i));
+                                        let is_overridden = ui.ctx().data(|d| d.get_temp::<bool>(raw_id).unwrap_or(false));
+                                        let use_markdown = !is_user && (global_markdown ^ is_overridden);
+                                        if !is_user {
+                                            let mode_lbl = if use_markdown { "Raw" } else { "MD" };
+                                            if ui
+                                                .button(egui::RichText::new(mode_lbl).size(12.0))
+                                                .on_hover_text("Toggle Raw vs Markdown preview for this message")
+                                                .clicked()
+                                            {
+                                                ui.ctx().data_mut(|d| d.insert_temp(raw_id, !is_overridden));
+                                            }
+                                        }
                                         if ui.button(egui::RichText::new("Copy").size(12.0)).clicked() {
                                             let to_copy = if has_hidden_thinking && !visible_body.is_empty() {
                                                 visible_body.clone()
@@ -2069,13 +2093,22 @@ impl eframe::App for PromptBuilderApp {
                                     } else {
                                         msg.content.as_str()
                                     };
-                                    ui.add(
-                                        egui::Label::new(
-                                            egui::RichText::new(display_text).monospace(),
-                                        )
-                                        .wrap()
-                                        .selectable(true),
+                                    let raw_id = egui::Id::new(("msg_raw_override", conv_id.as_str(), i));
+                                    let is_overridden = ui.ctx().data(|d| d.get_temp::<bool>(raw_id).unwrap_or(false));
+                                    let use_markdown = !is_user && (global_markdown ^ is_overridden);
+                                    let is_placeholder = matches!(
+                                        display_text,
+                                        "(waiting for model...)" | "(thinking...)" | "(thinking hidden)"
                                     );
+                                    if use_markdown && !is_placeholder {
+                                        markdown::render_markdown(ui, display_text, ("md_msg", conv_id.as_str(), i));
+                                    } else {
+                                        ui.add(
+                                            egui::Label::new(egui::RichText::new(display_text).monospace())
+                                                .wrap()
+                                                .selectable(true),
+                                        );
+                                    }
                                 });
 
                             ui.add_space(8.0);

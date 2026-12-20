@@ -2,6 +2,7 @@ mod app;
 mod config;
 mod directives;
 mod history;
+mod markdown;
 mod ollama;
 mod secrets;
 mod theme;
