@@ -14,7 +14,8 @@ pub fn render_markdown(ui: &mut egui::Ui, text: &str, id_salt: impl std::hash::H
                     }
                 }
                 Segment::Directive(xml) => {
-                    render_code_frame(ui, &xml, Some("xml"));
+                    let header = directive_header_label(&xml);
+                    render_code_frame(ui, &xml, header.as_deref());
                 }
             }
         }
@@ -543,4 +544,29 @@ fn render_table(
                 });
         });
     ui.add_space(6.0);
+}
+
+fn directive_header_label(xml: &str) -> Option<String> {
+    let first_end = xml.find('>')?;
+    let open_tag = &xml[..first_end];
+    let extract = |attr: &str| -> Option<String> {
+        let needle = format!("{attr}=\"");
+        let start = open_tag.find(&needle)? + needle.len();
+        let rest = &open_tag[start..];
+        let end = rest.find('"')?;
+        let val = rest[..end].trim();
+        if val.is_empty() { None } else { Some(val.to_string()) }
+    };
+    let path = extract("path");
+    let lang = extract("lang").or_else(|| {
+        path.as_deref()
+            .and_then(crate::directives::infer_lang_from_path)
+            .map(str::to_string)
+    });
+    match (path, lang) {
+        (Some(p), Some(l)) => Some(format!("{p} · {l}")),
+        (Some(p), None) => Some(p),
+        (None, Some(l)) => Some(l),
+        (None, None) => Some("xml".to_string()),
+    }
 }

@@ -15,11 +15,15 @@ pub enum Directive {
 pub enum CodeChange {
     Edit {
         path: String,
+        #[allow(dead_code)]
+        lang: Option<String>,
         search: String,
         replace: String,
     },
     Write {
         path: String,
+        #[allow(dead_code)]
+        lang: Option<String>,
         content: String,
     },
 }
@@ -319,6 +323,7 @@ pub fn parse_changes(text: &str) -> Vec<CodeChange> {
                     let search = strip_edge_newline(&body[s_marker_end..mid_pos]);
                     let replace = strip_edge_newline(&body[r_start..end_pos]);
                     changes.push(CodeChange::Edit {
+                        lang: infer_lang_from_path(&path).map(str::to_string),
                         path: path.clone(),
                         search,
                         replace,
@@ -329,7 +334,8 @@ pub fn parse_changes(text: &str) -> Vec<CodeChange> {
             TagKind::Write | TagKind::File => {
                 let content = clean_code_body(body);
                 if !content.trim().is_empty() {
-                    changes.push(CodeChange::Write { path, content });
+                    let lang = infer_lang_from_path(&path).map(str::to_string);
+                    changes.push(CodeChange::Write { path, lang, content });
                 }
             }
         }
@@ -345,8 +351,7 @@ pub fn build_preview(root: &Path, changes: &[CodeChange]) -> Vec<ChangePreview> 
             CodeChange::Edit {
                 path,
                 search,
-                replace,
-            } => match safe_resolve_existing(root, path) {
+                replace, .. } => match safe_resolve_existing(root, path) {
                 Ok(target) => match fs::read_to_string(&target) {
                     Ok(existing) => ChangePreview::Edit {
                         path: path.clone(),
@@ -371,7 +376,7 @@ pub fn build_preview(root: &Path, changes: &[CodeChange]) -> Vec<ChangePreview> 
                     replace: replace.clone(),
                 },
             },
-            CodeChange::Write { path, content } => match safe_resolve_for_write(root, path) {
+            CodeChange::Write { path, content, .. } => match safe_resolve_for_write(root, path) {
                 Ok(target) => {
                     let existing = fs::read_to_string(&target).ok();
                     let old_lines = existing.as_ref().map(|s| s.lines().count()).unwrap_or(0);
@@ -406,7 +411,7 @@ pub fn apply_changes_with_undo(
 
     for change in changes {
         match change {
-            CodeChange::Write { path, content } => {
+            CodeChange::Write { path, content, .. } => {
                 let target = safe_resolve_for_write(root, path)?;
                 if !snapshot_entries.iter().any(|(p, _)| p == &target) {
                     let prev = fs::read_to_string(&target).ok();
@@ -423,8 +428,7 @@ pub fn apply_changes_with_undo(
             CodeChange::Edit {
                 path,
                 search,
-                replace,
-            } => {
+                replace, .. } => {
                 let target = safe_resolve_existing(root, path)?;
                 let existing = fs::read_to_string(&target)
                     .map_err(|e| format!("Failed reading {path}: {e}"))?;
@@ -468,4 +472,48 @@ pub fn undo_snapshot(snapshot: &UndoSnapshot) -> Result<usize, String> {
         restored += 1;
     }
     Ok(restored)
+}
+
+#[allow(dead_code)]
+pub fn infer_lang_from_path(path: &str) -> Option<&'static str> {
+    let ext = std::path::Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str())?
+        .to_ascii_lowercase();
+    match ext.as_str() {
+        "rs" => Some("rust"),
+        "py" => Some("python"),
+        "js" | "mjs" | "cjs" => Some("javascript"),
+        "ts" | "mts" | "cts" => Some("typescript"),
+        "tsx" => Some("tsx"),
+        "jsx" => Some("jsx"),
+        "json" => Some("json"),
+        "toml" => Some("toml"),
+        "yaml" | "yml" => Some("yaml"),
+        "md" | "markdown" => Some("markdown"),
+        "sh" | "bash" | "zsh" => Some("bash"),
+        "html" | "htm" => Some("html"),
+        "css" => Some("css"),
+        "xml" | "svg" => Some("xml"),
+        "c" | "h" => Some("c"),
+        "cc" | "cpp" | "cxx" | "hpp" => Some("cpp"),
+        "go" => Some("go"),
+        "java" => Some("java"),
+        "sql" => Some("sql"),
+        _ => None,
+    }
+}
+
+#[allow(dead_code)]
+fn extract_xml_attr(tag_inner: &str, attr_name: &str) -> Option<String> {
+    let needle = format!("{attr_name}=\"");
+    let start = tag_inner.find(&needle)? + needle.len();
+    let rest = &tag_inner[start..];
+    let end = rest.find('"')?;
+    let val = rest[..end].trim();
+    if val.is_empty() {
+        None
+    } else {
+        Some(val.to_string())
+    }
 }

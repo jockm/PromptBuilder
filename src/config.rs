@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
 
-pub const CURRENT_RULES_VERSION: u32 = 4;
+pub const CURRENT_RULES_VERSION: u32 = 6;
 
 pub const CODING_XML_RULES: &str = "\
 <rules>

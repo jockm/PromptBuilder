@@ -1965,7 +1965,7 @@ impl eframe::App for PromptBuilderApp {
                                                 let writes: Vec<(&String, &String)> = changes
                                                     .iter()
                                                     .filter_map(|c| match c {
-                                                        CodeChange::Write { path, content } => {
+                                                        CodeChange::Write { path, content, .. } => {
                                                             Some((path, content))
                                                         }
                                                         _ => None,
