@@ -8,11 +8,11 @@ use crate::directives::{
     UndoSnapshot,
 };
 use crate::history::Conversation;
+use crate::markdown;
 use crate::ollama::{
     fetch_models, fetch_ps, stream_chat, unload_model, ChatMessage, MessageMetrics, RunningModel,
 };
 use crate::secrets;
-use crate::markdown;
 use crate::theme;
 use crate::tree::TreeNode;
 use eframe::egui;
@@ -666,13 +666,13 @@ impl PromptBuilderApp {
                         Self::render_tree_nodes(ui, &node.children, selections);
                     });
             } else {
-                let entry = selections.entry(node.path.clone()).or_insert_with(|| {
-                    FileSelection {
+                let entry = selections
+                    .entry(node.path.clone())
+                    .or_insert_with(|| FileSelection {
                         selected: false,
                         line_range: String::new(),
                         approx_tokens: node.approx_tokens,
-                    }
-                });
+                    });
 
                 ui.horizontal(|ui| {
                     ui.set_min_width(ui.available_width());
@@ -699,6 +699,7 @@ impl PromptBuilderApp {
 
 impl eframe::App for PromptBuilderApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        let was_streaming_before_poll = self.is_streaming;
         if !self.ui_initialized {
             theme::setup_fonts(ctx);
             self.apply_theme(ctx);
@@ -1158,6 +1159,14 @@ impl eframe::App for PromptBuilderApp {
             });
 
         // Left Column: Standing Rules + Model Options + Project Tree + Outline Editor + Copy/Send/Stop
+        if was_streaming_before_poll && !self.is_streaming && self.config.notify_on_complete {
+            let is_focused = ctx.input(|i| i.viewport().focused.unwrap_or(true));
+            if !is_focused {
+                ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(
+                    egui::UserAttentionType::Critical,
+                ));
+            }
+        }
         let max_left_width = (ctx.screen_rect().width() - 280.0).max(360.0);
         let left_frame = egui::Frame::side_top_panel(&ctx.style())
             .inner_margin(egui::Margin::symmetric(12.0, 10.0));
@@ -1827,6 +1836,15 @@ impl eframe::App for PromptBuilderApp {
                         {
                             self.config.save();
                         }
+                        if ui
+                            .checkbox(&mut self.config.notify_on_complete, "Notify")
+                            .on_hover_text(
+                                "Bounce Dock / flash taskbar when a response finishes while unfocused",
+                            )
+                            .changed()
+                        {
+                            self.config.save();
+                        }
                     });
                 });
                 let hide_thinking = self.config.hide_thinking;
@@ -2139,7 +2157,8 @@ impl eframe::App for PromptBuilderApp {
                 self.save_active_conv();
                 self.send_to_backend(ctx);
             } else {
-                self.status = "Error: Open a project folder before fulfilling requests.".to_string();
+                self.status =
+                    "Error: Open a project folder before fulfilling requests.".to_string();
             }
         }
 
@@ -2150,7 +2169,8 @@ impl eframe::App for PromptBuilderApp {
                 ctx.copy_text(payload);
                 self.status = format!("Copied fulfilled directives to clipboard (~{approx}t)");
             } else {
-                self.status = "Error: Open a project folder before fulfilling requests.".to_string();
+                self.status =
+                    "Error: Open a project folder before fulfilling requests.".to_string();
             }
         }
 

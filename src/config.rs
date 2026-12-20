@@ -237,6 +237,8 @@ pub struct AppConfig {
     pub render_markdown: bool,
     #[serde(default = "default_true")]
     pub syntax_highlight: bool,
+    #[serde(default = "default_true")]
+    pub notify_on_complete: bool,
     #[serde(default = "default_rule_presets")]
     pub rule_presets: Vec<RulePreset>,
     #[serde(default = "default_active_preset")]
@@ -266,6 +268,7 @@ impl Default for AppConfig {
             hide_thinking: false,
             render_markdown: true,
             syntax_highlight: true,
+            notify_on_complete: true,
             rule_presets: default_rule_presets(),
             active_preset: default_active_preset(),
             model_options: ModelOptions::default(),
