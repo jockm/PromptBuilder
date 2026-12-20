@@ -1818,10 +1818,20 @@ impl eframe::App for PromptBuilderApp {
                         {
                             self.config.save();
                         }
+                        if ui
+                            .checkbox(&mut self.config.syntax_highlight, "Syntax")
+                            .on_hover_text(
+                                "Highlight recognized languages in Markdown and <write>/<edit> blocks",
+                            )
+                            .changed()
+                        {
+                            self.config.save();
+                        }
                     });
                 });
                 let hide_thinking = self.config.hide_thinking;
                 let global_markdown = self.config.render_markdown;
+                let syntax_highlight = self.config.syntax_highlight;
                 ui.add_space(4.0);
                 ui.separator();
                 ui.add_space(6.0);
@@ -2101,7 +2111,7 @@ impl eframe::App for PromptBuilderApp {
                                         "(waiting for model...)" | "(thinking...)" | "(thinking hidden)"
                                     );
                                     if use_markdown && !is_placeholder {
-                                        markdown::render_markdown(ui, display_text, ("md_msg", conv_id.as_str(), i));
+                                        markdown::render_markdown(ui, display_text, ("md_msg", conv_id.as_str(), i), syntax_highlight);
                                     } else {
                                         ui.add(
                                             egui::Label::new(egui::RichText::new(display_text).monospace())

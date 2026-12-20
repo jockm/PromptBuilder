@@ -3,19 +3,23 @@ use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, T
 
 /// Render Markdown in egui, keeping XML directive blocks (<edit>, <write>, <file>, <list>)
 /// in clean monospace frames so code patches are never mangled.
-pub fn render_markdown(ui: &mut egui::Ui, text: &str, id_salt: impl std::hash::Hash) {
+pub fn render_markdown(
+    ui: &mut egui::Ui,
+    text: &str,
+    id_salt: impl std::hash::Hash,
+    syntax_highlight: bool,
+) {
     let segments = split_xml_directives(text);
     ui.push_id(id_salt, |ui| {
         for (idx, seg) in segments.into_iter().enumerate() {
             match seg {
                 Segment::Markdown(md) => {
                     if !md.trim().is_empty() {
-                        render_md_chunk(ui, &md, idx);
+                        render_md_chunk(ui, &md, idx, syntax_highlight);
                     }
                 }
                 Segment::Directive(xml) => {
-                    let header = directive_header_label(&xml);
-                    render_code_frame(ui, &xml, header.as_deref());
+                    render_directive_frame(ui, &xml, syntax_highlight);
                 }
             }
         }
@@ -159,10 +163,19 @@ fn prettify_tex(expr: &str) -> String {
     s
 }
 
-fn render_code_frame(ui: &mut egui::Ui, code: &str, lang: Option<&str>) {
+fn render_code_frame(
+    ui: &mut egui::Ui,
+    code: &str,
+    header_label: Option<&str>,
+    highlight_lang: Option<&str>,
+    syntax_highlight: bool,
+) {
     let visuals = ui.visuals();
     let bg = visuals.code_bg_color;
     let stroke = visuals.widgets.noninteractive.bg_stroke;
+    let dark_mode = visuals.dark_mode;
+    let trimmed = code.trim_end_matches('\n');
+
     egui::Frame::none()
         .fill(bg)
         .stroke(stroke)
@@ -170,17 +183,76 @@ fn render_code_frame(ui: &mut egui::Ui, code: &str, lang: Option<&str>) {
         .inner_margin(egui::Margin::symmetric(10.0, 8.0))
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
-            if let Some(l) = lang.filter(|l| !l.trim().is_empty()) {
+            if let Some(l) = header_label.filter(|l| !l.trim().is_empty()) {
                 ui.label(egui::RichText::new(l.trim()).small().weak().monospace());
                 ui.add_space(2.0);
             }
-            ui.add(
-                egui::Label::new(egui::RichText::new(code.trim_end_matches('\n')).monospace())
-                    .wrap()
-                    .selectable(true),
-            );
+            let highlighted = if syntax_highlight {
+                highlight_lang.and_then(|l| crate::highlight::highlight_code(trimmed, l, dark_mode))
+            } else {
+                None
+            };
+            if let Some(job) = highlighted {
+                ui.add(egui::Label::new(job).wrap().selectable(true));
+            } else {
+                ui.add(
+                    egui::Label::new(egui::RichText::new(trimmed).monospace())
+                        .wrap()
+                        .selectable(true),
+                );
+            }
         });
     ui.add_space(4.0);
+}
+
+fn render_directive_frame(ui: &mut egui::Ui, xml: &str, syntax_highlight: bool) {
+    let Some(first_end) = xml.find('>') else {
+        render_code_frame(ui, xml, Some("xml"), Some("xml"), syntax_highlight);
+        return;
+    };
+    let open_tag = &xml[..first_end];
+    let extract = |attr: &str| -> Option<String> {
+        let needle = format!("{attr}=\"");
+        let start = open_tag.find(&needle)? + needle.len();
+        let rest = &open_tag[start..];
+        let end = rest.find('"')?;
+        let val = rest[..end].trim();
+        if val.is_empty() { None } else { Some(val.to_string()) }
+    };
+
+    let path = extract("path");
+    let lang = extract("lang").or_else(|| {
+        path.as_deref()
+            .and_then(crate::directives::infer_lang_from_path)
+            .map(str::to_string)
+    });
+
+    let close_tag = if open_tag.starts_with("<write") {
+        Some("</write>")
+    } else if open_tag.starts_with("<edit") {
+        Some("</edit>")
+    } else {
+        None
+    };
+
+    if let Some(ct) = close_tag {
+        let after_open = &xml[first_end + 1..];
+        let inner = after_open.strip_suffix(ct).unwrap_or(after_open);
+        let body = inner
+            .strip_prefix("\r\n")
+            .or_else(|| inner.strip_prefix('\n'))
+            .unwrap_or(inner);
+        let prefix = if open_tag.starts_with("<write") { "write" } else { "edit" };
+        let header = match (path.as_deref(), lang.as_deref()) {
+            (Some(p), Some(l)) => format!("{prefix}: {p} · {l}"),
+            (Some(p), None) => format!("{prefix}: {p}"),
+            (None, Some(l)) => format!("{prefix} · {l}"),
+            (None, None) => prefix.to_string(),
+        };
+        render_code_frame(ui, body, Some(&header), lang.as_deref(), syntax_highlight);
+    } else {
+        render_code_frame(ui, xml, Some("xml"), Some("xml"), syntax_highlight);
+    }
 }
 
 #[derive(Clone, Default)]
@@ -249,7 +321,7 @@ impl InlineStyle {
     }
 }
 
-fn render_md_chunk(ui: &mut egui::Ui, md: &str, chunk_idx: usize) {
+fn render_md_chunk(ui: &mut egui::Ui, md: &str, chunk_idx: usize, syntax_highlight: bool) {
     let mut opts = Options::empty();
     opts.insert(Options::ENABLE_TABLES);
     opts.insert(Options::ENABLE_STRIKETHROUGH);
@@ -390,7 +462,7 @@ fn render_md_chunk(ui: &mut egui::Ui, md: &str, chunk_idx: usize) {
                 }
                 TagEnd::CodeBlock => {
                     in_code_block = false;
-                    render_code_frame(ui, &code_buf, code_lang.as_deref());
+                    render_code_frame(ui, &code_buf, code_lang.as_deref(), code_lang.as_deref(), syntax_highlight);
                     code_buf.clear();
                     code_lang = None;
                 }
@@ -546,27 +618,3 @@ fn render_table(
     ui.add_space(6.0);
 }
 
-fn directive_header_label(xml: &str) -> Option<String> {
-    let first_end = xml.find('>')?;
-    let open_tag = &xml[..first_end];
-    let extract = |attr: &str| -> Option<String> {
-        let needle = format!("{attr}=\"");
-        let start = open_tag.find(&needle)? + needle.len();
-        let rest = &open_tag[start..];
-        let end = rest.find('"')?;
-        let val = rest[..end].trim();
-        if val.is_empty() { None } else { Some(val.to_string()) }
-    };
-    let path = extract("path");
-    let lang = extract("lang").or_else(|| {
-        path.as_deref()
-            .and_then(crate::directives::infer_lang_from_path)
-            .map(str::to_string)
-    });
-    match (path, lang) {
-        (Some(p), Some(l)) => Some(format!("{p} · {l}")),
-        (Some(p), None) => Some(p),
-        (None, Some(l)) => Some(l),
-        (None, None) => Some("xml".to_string()),
-    }
-}

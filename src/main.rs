@@ -1,6 +1,7 @@
 mod app;
 mod config;
 mod directives;
+mod highlight;
 mod history;
 mod markdown;
 mod ollama;
