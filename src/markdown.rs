@@ -9,14 +9,18 @@ pub fn render_markdown(
     id_salt: impl std::hash::Hash,
     syntax_highlight: bool,
 ) {
-    let segments = split_xml_directives(text);
+    let segments = split_display_math(split_xml_directives(text));
     ui.push_id(id_salt, |ui| {
         for (idx, seg) in segments.into_iter().enumerate() {
             match seg {
                 Segment::Markdown(md) => {
                     if !md.trim().is_empty() {
-                        render_md_chunk(ui, &md, idx, syntax_highlight);
+                        let pre = preprocess_inline_math(&md);
+                        render_md_chunk(ui, &pre, idx, syntax_highlight);
                     }
+                }
+                Segment::DisplayMath(expr) => {
+                    render_math_frame(ui, &expr);
                 }
                 Segment::Directive(xml) => {
                     render_directive_frame(ui, &xml, syntax_highlight);
@@ -28,6 +32,7 @@ pub fn render_markdown(
 
 enum Segment {
     Markdown(String),
+    DisplayMath(String),
     Directive(String),
 }
 
@@ -89,78 +94,387 @@ fn find_next_directive(text: &str) -> Option<(usize, usize)> {
     None
 }
 
-fn format_inline_math(input: &str) -> String {
+fn split_display_math(segments: Vec<Segment>) -> Vec<Segment> {
+    let mut out = Vec::new();
+    for seg in segments {
+        match seg {
+            Segment::Markdown(text) => split_display_math_in_text(&text, &mut out),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn split_display_math_in_text(text: &str, out: &mut Vec<Segment>) {
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    let mut in_fence = false;
+    let mut buf = String::new();
+
+    while i < bytes.len() {
+        let at_line_start = i == 0 || bytes[i - 1] == b'\n';
+        if at_line_start && text[i..].starts_with("```") {
+            in_fence = !in_fence;
+            buf.push_str("```");
+            i += 3;
+            continue;
+        }
+        if !in_fence && text[i..].starts_with("$$") {
+            let after_open = &text[i + 2..];
+            if let Some(end_rel) = after_open.find("$$") {
+                if !buf.trim().is_empty() {
+                    out.push(Segment::Markdown(std::mem::take(&mut buf)));
+                } else {
+                    buf.clear();
+                }
+                let expr = after_open[..end_rel].trim().to_string();
+                if !expr.is_empty() {
+                    out.push(Segment::DisplayMath(expr));
+                }
+                i += 2 + end_rel + 2;
+                continue;
+            }
+        }
+        let ch = text[i..].chars().next().unwrap();
+        buf.push(ch);
+        i += ch.len_utf8();
+    }
+
+    if !buf.trim().is_empty() {
+        out.push(Segment::Markdown(buf));
+    }
+}
+
+fn preprocess_inline_math(input: &str) -> String {
     if !input.contains('$') {
         return input.to_string();
     }
+    let bytes = input.as_bytes();
+    let mut i = 0;
+    let mut in_fence = false;
+    let mut in_inline_code = false;
     let mut out = String::with_capacity(input.len());
-    let mut chars = input.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c == '$' {
-            // Skip $$ display math delimiters or handle single $...$
-            let is_double = chars.peek() == Some(&'$');
-            if is_double {
-                chars.next();
+
+    while i < bytes.len() {
+        let at_line_start = i == 0 || bytes[i - 1] == b'\n';
+        if !in_inline_code && at_line_start && input[i..].starts_with("```") {
+            in_fence = !in_fence;
+            out.push_str("```");
+            i += 3;
+            continue;
+        }
+        if !in_fence && bytes[i] == b'`' {
+            in_inline_code = !in_inline_code;
+            out.push('`');
+            i += 1;
+            continue;
+        }
+        if !in_fence && !in_inline_code && bytes[i] == b'$' {
+            // Skip escaped \$ or $$
+            if i > 0 && bytes[i - 1] == b'\\' {
+                out.push('$');
+                i += 1;
+                continue;
             }
-            let mut expr = String::new();
-            let mut closed = false;
-            while let Some(mc) = chars.next() {
-                if mc == '$' {
-                    if is_double && chars.peek() == Some(&'$') {
-                        chars.next();
-                    }
-                    closed = true;
+            if input[i..].starts_with("$$") {
+                out.push_str("$$");
+                i += 2;
+                continue;
+            }
+            let after = &input[i + 1..];
+            // Find closing $ on the same line, not preceded by \
+            let mut end_rel = None;
+            let mut j = 0;
+            let ab = after.as_bytes();
+            while j < ab.len() {
+                if ab[j] == b'\n' {
                     break;
                 }
-                expr.push(mc);
-            }
-            if closed && !expr.trim().is_empty() {
-                out.push_str(&prettify_tex(&expr));
-            } else {
-                out.push('$');
-                if is_double {
-                    out.push('$');
+                if ab[j] == b'$' && (j == 0 || ab[j - 1] != b'\\') {
+                    end_rel = Some(j);
+                    break;
                 }
-                out.push_str(&expr);
+                j += 1;
             }
-        } else {
-            out.push(c);
+            if let Some(end) = end_rel {
+                let expr = &after[..end];
+                let trimmed = expr.trim();
+                // Avoid matching currency like "$5 and $10" (starts with space or empty)
+                if !trimmed.is_empty() && !expr.starts_with(' ') && !expr.ends_with(' ') {
+                    out.push_str(&prettify_tex(trimmed));
+                    i += 1 + end + 1;
+                    continue;
+                }
+            }
         }
+        let ch = input[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn render_math_frame(ui: &mut egui::Ui, raw_expr: &str) {
+    let pretty = prettify_tex(raw_expr);
+    let visuals = ui.visuals();
+    let bg = visuals.code_bg_color;
+    let stroke = visuals.widgets.noninteractive.bg_stroke;
+    let strong_color = visuals.strong_text_color();
+    egui::Frame::none()
+        .fill(bg)
+        .stroke(stroke)
+        .rounding(egui::Rounding::same(6.0))
+        .inner_margin(egui::Margin::symmetric(12.0, 8.0))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.vertical_centered(|ui| {
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(&pretty)
+                            .size(15.0)
+                            .color(strong_color),
+                    )
+                    .wrap()
+                    .selectable(true),
+                )
+                .on_hover_text(raw_expr);
+            });
+        });
+    ui.add_space(6.0);
+}
+
+fn take_braced_group(s: &str) -> Option<(&str, usize)> {
+    if !s.starts_with('{') {
+        return None;
+    }
+    let mut depth = 0usize;
+    for (idx, ch) in s.char_indices() {
+        match ch {
+            '{' => depth += 1,
+            '}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some((&s[1..idx], idx + 1));
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn to_subscript_char(c: char) -> Option<char> {
+    match c {
+        '0' => Some('₀'), '1' => Some('₁'), '2' => Some('₂'), '3' => Some('₃'), '4' => Some('₄'),
+        '5' => Some('₅'), '6' => Some('₆'), '7' => Some('₇'), '8' => Some('₈'), '9' => Some('₉'),
+        '+' => Some('₊'), '-' => Some('₋'), '=' => Some('₌'), '(' => Some('₍'), ')' => Some('₎'),
+        'a' => Some('ₐ'), 'e' => Some('ₑ'), 'h' => Some('ₕ'), 'i' => Some('ᵢ'), 'j' => Some('ⱼ'),
+        'k' => Some('ₖ'), 'l' => Some('ₗ'), 'm' => Some('ₘ'), 'n' => Some('ₙ'), 'o' => Some('ₒ'),
+        'p' => Some('ₚ'), 'r' => Some('ᵣ'), 's' => Some('ₛ'), 't' => Some('ₜ'), 'u' => Some('ᵤ'),
+        'v' => Some('ᵥ'), 'x' => Some('ₓ'),
+        _ => None,
+    }
+}
+
+fn to_superscript_char(c: char) -> Option<char> {
+    match c {
+        '0' => Some('⁰'), '1' => Some('¹'), '2' => Some('²'), '3' => Some('³'), '4' => Some('⁴'),
+        '5' => Some('⁵'), '6' => Some('⁶'), '7' => Some('⁷'), '8' => Some('⁸'), '9' => Some('⁹'),
+        '+' => Some('⁺'), '-' => Some('⁻'), '=' => Some('⁼'), '(' => Some('⁽'), ')' => Some('⁾'),
+        'n' => Some('ⁿ'), 'i' => Some('ⁱ'), 'x' => Some('ˣ'), 'y' => Some('ʸ'), 'k' => Some('ᵏ'),
+        'm' => Some('ᵐ'), 't' => Some('ᵗ'),
+        _ => None,
+    }
+}
+
+fn convert_scripts(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    let bytes = input.as_bytes();
+    while i < bytes.len() {
+        let ch = input[i..].chars().next().unwrap();
+        if ch == '_' || ch == '^' {
+            let is_sub = ch == '_';
+            let rest = &input[i + 1..];
+            let (content, consumed) = if let Some((inner, len)) = take_braced_group(rest) {
+                (inner, 1 + len)
+            } else if let Some(next_ch) = rest.chars().next() {
+                (&rest[..next_ch.len_utf8()], 1 + next_ch.len_utf8())
+            } else {
+                out.push(ch);
+                i += 1;
+                continue;
+            };
+            let converted: Option<String> = content
+                .chars()
+                .map(|c| {
+                    if is_sub {
+                        to_subscript_char(c)
+                    } else {
+                        to_superscript_char(c)
+                    }
+                })
+                .collect();
+            if let Some(script_str) = converted {
+                out.push_str(&script_str);
+            } else {
+                out.push(ch);
+                out.push_str(content);
+            }
+            i += consumed;
+            continue;
+        }
+        out.push(ch);
+        i += ch.len_utf8();
     }
     out
 }
 
 fn prettify_tex(expr: &str) -> String {
     let mut s = expr.trim().to_string();
-    // Unwrap \text{...}
-    while let Some(start) = s.find("\\text{") {
-        let after = &s[start + 6..];
-        if let Some(end) = after.find('}') {
-            let inner = after[..end].to_string();
-            s.replace_range(start..start + 6 + end + 1, &inner);
-        } else {
-            break;
+
+    // Unwrap \text{...}, \mathrm{...}, \mathbf{...}
+    for cmd in ["\\text", "\\mathrm", "\\mathbf"] {
+        while let Some(pos) = s.find(cmd) {
+            let after = &s[pos + cmd.len()..];
+            if let Some((inner, len)) = take_braced_group(after) {
+                let inner_owned = inner.to_string();
+                s.replace_range(pos..pos + cmd.len() + len, &inner_owned);
+            } else {
+                break;
+            }
         }
     }
+
+    // Convert \frac{a}{b}
+    while let Some(pos) = s.find("\\frac") {
+        let after = &s[pos + 5..];
+        let Some((num, num_len)) = take_braced_group(after) else {
+            break;
+        };
+        let after_num = &after[num_len..];
+        let Some((den, den_len)) = take_braced_group(after_num) else {
+            break;
+        };
+        let n = num.trim();
+        let d = den.trim();
+        let repl = match (n, d) {
+            ("1", "2") => "½".to_string(),
+            ("1", "3") => "⅓".to_string(),
+            ("2", "3") => "⅔".to_string(),
+            ("1", "4") => "¼".to_string(),
+            ("3", "4") => "¾".to_string(),
+            ("1", "5") => "⅕".to_string(),
+            ("1", "6") => "⅙".to_string(),
+            ("1", "8") => "⅛".to_string(),
+            _ => {
+                let simple = |t: &str| !t.contains(' ') && !t.contains('+') && !t.contains('-');
+                if simple(n) && simple(d) {
+                    format!("{n}/{d}")
+                } else {
+                    format!("({n})/({d})")
+                }
+            }
+        };
+        s.replace_range(pos..pos + 5 + num_len + den_len, &repl);
+    }
+
+    // Convert \sqrt{x}
+    while let Some(pos) = s.find("\\sqrt") {
+        let after = &s[pos + 5..];
+        let Some((inner, len)) = take_braced_group(after) else {
+            break;
+        };
+        let inner_t = inner.trim();
+        let repl = if inner_t.chars().count() == 1 {
+            format!("√{inner_t}")
+        } else {
+            format!("√({inner_t})")
+        };
+        s.replace_range(pos..pos + 5 + len, &repl);
+    }
+
     let replacements = [
-        ("\\cdot", "·"),
+        ("\\Leftrightarrow", "⇔"),
+        ("\\Rightarrow", "⇒"),
+        ("\\rightarrow", "→"),
+        ("\\leftarrow", "←"),
+        ("\\subseteq", "⊆"),
+        ("\\partial", "∂"),
+        ("\\epsilon", "ε"),
+        ("\\approx", "≈"),
+        ("\\lambda", "λ"),
+        ("\\subset", "⊂"),
+        ("\\forall", "∀"),
+        ("\\exists", "∃"),
+        ("\\ldots", "…"),
+        ("\\cdots", "…"),
         ("\\times", "×"),
+        ("\\infty", "∞"),
+        ("\\equiv", "≡"),
+        ("\\notin", "∉"),
+        ("\\alpha", "α"),
+        ("\\gamma", "γ"),
+        ("\\delta", "δ"),
+        ("\\theta", "θ"),
+        ("\\sigma", "σ"),
+        ("\\omega", "ω"),
+        ("\\Delta", "Δ"),
+        ("\\Sigma", "Σ"),
+        ("\\Omega", "Ω"),
+        ("\\nabla", "∇"),
+        ("\\left|", "|"),
+        ("\\right|", "|"),
+        ("\\lvert", "|"),
+        ("\\rvert", "|"),
+        ("\\left(", "("),
+        ("\\right)", ")"),
+        ("\\left[", "["),
+        ("\\right]", "]"),
+        ("\\cdot", "·"),
+        ("\\dots", "…"),
+        ("\\prod", "∏"),
+        ("\\beta", "β"),
+        ("\\quad", "  "),
+        ("\\leq", "≤"),
+        ("\\geq", "≥"),
+        ("\\neq", "≠"),
+        ("\\sum", "∑"),
+        ("\\int", "∫"),
+        ("\\cup", "∪"),
+        ("\\cap", "∩"),
+        ("\\div", "÷"),
         ("\\log", "log"),
+        ("\\sin", "sin"),
+        ("\\cos", "cos"),
+        ("\\tan", "tan"),
+        ("\\min", "min"),
+        ("\\max", "max"),
+        ("\\lim", "lim"),
+        ("\\tau", "τ"),
+        ("\\phi", "φ"),
         ("\\le", "≤"),
         ("\\ge", "≥"),
-        ("\\neq", "≠"),
-        ("\\approx", "≈"),
-        ("\\infty", "∞"),
-        ("\\rightarrow", "→"),
+        ("\\ne", "≠"),
+        ("\\pm", "±"),
+        ("\\mp", "∓"),
         ("\\to", "→"),
-        ("^2", "²"),
-        ("^3", "³"),
-        ("^n", "ⁿ"),
+        ("\\in", "∈"),
+        ("\\ln", "ln"),
+        ("\\mu", "μ"),
+        ("\\pi", "π"),
+        ("\\Pi", "Π"),
+        ("\\{", "{"),
+        ("\\}", "}"),
+        ("\\,", " "),
+        ("\\;", " "),
+        ("\\:", " "),
     ];
     for (from, to) in replacements {
         s = s.replace(from, to);
     }
-    s
+
+    convert_scripts(&s)
 }
 
 fn render_code_frame(
@@ -517,9 +831,8 @@ fn render_md_chunk(ui: &mut egui::Ui, md: &str, chunk_idx: usize, syntax_highlig
                         job.append(&prefix, 0.0, fmt);
                         item_prefix_pending = false;
                     }
-                    let formatted = format_inline_math(&t);
                     let fmt = style.text_format(ui, false);
-                    job.append(&formatted, 0.0, fmt);
+                    job.append(&t, 0.0, fmt);
                 }
             }
             Event::Code(c) => {
