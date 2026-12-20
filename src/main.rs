@@ -4,6 +4,7 @@ mod directives;
 mod highlight;
 mod history;
 mod markdown;
+mod runner;
 mod ollama;
 mod secrets;
 mod theme;
