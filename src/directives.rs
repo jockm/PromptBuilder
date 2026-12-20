@@ -517,3 +517,64 @@ fn extract_xml_attr(tag_inner: &str, attr_name: &str) -> Option<String> {
         Some(val.to_string())
     }
 }
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunRequest {
+    pub command: String,
+    pub after: Option<String>,
+    pub lines: Option<usize>,
+}
+
+#[allow(dead_code)]
+pub fn parse_run_requests(text: &str) -> Vec<RunRequest> {
+    let mut out = Vec::new();
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    let mut in_fence = false;
+
+    while i < bytes.len() {
+        let at_line_start = i == 0 || bytes[i - 1] == b'\n';
+        if at_line_start && text[i..].starts_with("```") {
+            in_fence = !in_fence;
+            i += 3;
+            continue;
+        }
+        if !in_fence && text[i..].starts_with("<run") {
+            let after_tag = &text[i + 4..];
+            let valid_delim = after_tag
+                .chars()
+                .next()
+                .map(|c| c == '>' || c.is_ascii_whitespace())
+                .unwrap_or(false);
+            if valid_delim {
+                if let Some(open_end_rel) = text[i..].find('>') {
+                    let open_tag = &text[i..i + open_end_rel];
+                    let body_start = i + open_end_rel + 1;
+                    if let Some(close_rel) = text[body_start..].find("</run>") {
+                        let raw_body = &text[body_start..body_start + close_rel];
+                        let trimmed = raw_body
+                            .trim_start_matches(['\r', '\n'])
+                            .trim_end_matches(['\r', '\n']);
+                        if !trimmed.trim().is_empty() {
+                            let after = extract_xml_attr(open_tag, "after");
+                            let lines = extract_xml_attr(open_tag, "lines")
+                                .and_then(|v| v.parse::<usize>().ok());
+                            out.push(RunRequest {
+                                command: trimmed.to_string(),
+                                after,
+                                lines,
+                            });
+                        }
+                        i = body_start + close_rel + "</run>".len();
+                        continue;
+                    }
+                }
+            }
+        }
+        let ch = text[i..].chars().next().unwrap();
+        i += ch.len_utf8();
+    }
+
+    out
+}
