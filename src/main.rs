@@ -10,6 +10,7 @@ mod runner;
 mod secrets;
 mod theme;
 mod tree;
+mod tui;
 
 use eframe::egui;
 
@@ -18,11 +19,11 @@ pub const APP_VERSION: &str = "0.3";
 fn main() -> eframe::Result<()> {
     let cli = parse_cli_args();
     if cli.tui {
-        eprintln!("PromptBuilder TUI mode (-t/--tui) is being wired up in T2-T4.");
-        if let Some(ref d) = cli.dir {
-            eprintln!("Initial directory requested: {}", d.display());
+        if let Err(e) = tui::run(cli.dir) {
+            eprintln!("TUI error: {e}");
+            std::process::exit(1);
         }
-        std::process::exit(0);
+        return Ok(());
     }
     let initial_dir = cli.dir;
 
