@@ -30,13 +30,13 @@ pub fn render_markdown(
     });
 }
 
-enum Segment {
+pub(crate) enum Segment {
     Markdown(String),
     DisplayMath(String),
     Directive(String),
 }
 
-fn split_xml_directives(text: &str) -> Vec<Segment> {
+pub(crate) fn split_xml_directives(text: &str) -> Vec<Segment> {
     let mut out = Vec::new();
     let mut rest = text;
     let mut md_buf = String::new();
@@ -94,7 +94,7 @@ fn find_next_directive(text: &str) -> Option<(usize, usize)> {
     None
 }
 
-fn split_display_math(segments: Vec<Segment>) -> Vec<Segment> {
+pub(crate) fn split_display_math(segments: Vec<Segment>) -> Vec<Segment> {
     let mut out = Vec::new();
     for seg in segments {
         match seg {
@@ -145,7 +145,7 @@ fn split_display_math_in_text(text: &str, out: &mut Vec<Segment>) {
     }
 }
 
-fn preprocess_inline_math(input: &str) -> String {
+pub(crate) fn preprocess_inline_math(input: &str) -> String {
     if !input.contains('$') {
         return input.to_string();
     }
@@ -330,7 +330,7 @@ fn convert_scripts(input: &str) -> String {
     out
 }
 
-fn prettify_tex(expr: &str) -> String {
+pub(crate) fn prettify_tex(expr: &str) -> String {
     let mut s = expr.trim().to_string();
 
     // Unwrap \text{...}, \mathrm{...}, \mathbf{...}

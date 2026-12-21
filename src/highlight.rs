@@ -98,3 +98,64 @@ pub fn highlight_code(code: &str, lang: &str, dark_mode: bool) -> Option<egui::t
 
     Some(job)
 }
+
+/// Highlight `code` using syntect into ratatui `Line`s (for TUI mode).
+/// Returns `None` for unrecognized languages so the caller falls back to plain text.
+pub fn highlight_code_ratatui(
+    code: &str,
+    lang: &str,
+    dark_mode: bool,
+) -> Option<Vec<ratatui::text::Line<'static>>> {
+    let ss = syntax_set();
+    let token = normalize_token(lang);
+    if token.is_empty() {
+        return None;
+    }
+
+    let syntax = ss
+        .find_syntax_by_token(token)
+        .or_else(|| ss.find_syntax_by_name(lang.trim()))?;
+
+    let ts = theme_set();
+    let preferred = if dark_mode {
+        "base16-ocean.dark"
+    } else {
+        "InspiredGitHub"
+    };
+    let theme = ts
+        .themes
+        .get(preferred)
+        .or_else(|| ts.themes.values().next())?;
+
+    let mut h = HighlightLines::new(syntax, theme);
+    let mut lines = Vec::new();
+
+    for raw_line in LinesWithEndings::from(code) {
+        let ranges = h.highlight_line(raw_line, ss).ok()?;
+        let mut spans = Vec::with_capacity(ranges.len());
+        for (style, piece) in ranges {
+            let text = piece.trim_end_matches(['\r', '\n']);
+            if text.is_empty() {
+                continue;
+            }
+            let mut rstyle = ratatui::style::Style::default().fg(ratatui::style::Color::Rgb(
+                style.foreground.r,
+                style.foreground.g,
+                style.foreground.b,
+            ));
+            if style.font_style.contains(FontStyle::ITALIC) {
+                rstyle = rstyle.add_modifier(ratatui::style::Modifier::ITALIC);
+            }
+            if style.font_style.contains(FontStyle::BOLD) {
+                rstyle = rstyle.add_modifier(ratatui::style::Modifier::BOLD);
+            }
+            if style.font_style.contains(FontStyle::UNDERLINE) {
+                rstyle = rstyle.add_modifier(ratatui::style::Modifier::UNDERLINED);
+            }
+            spans.push(ratatui::text::Span::styled(text.to_string(), rstyle));
+        }
+        lines.push(ratatui::text::Line::from(spans));
+    }
+
+    Some(lines)
+}
