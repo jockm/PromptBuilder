@@ -1,5 +1,6 @@
 mod app;
 mod config;
+mod core;
 mod directives;
 mod highlight;
 mod history;

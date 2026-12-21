@@ -1,53 +1,32 @@
 use crate::config::{
-    default_rule_presets, AppConfig, BackendKind, ModelOptions, RulePreset, ThinkMode,
-    CODING_XML_RULES,
+    default_rule_presets, BackendKind, ModelOptions, RulePreset, ThinkMode, CODING_XML_RULES,
 };
+use crate::core::{split_thinking, AppCore, FileSelection, OutlineItem};
 use crate::directives::{
-    apply_changes_with_undo, build_preview, execute_directives, format_file_block, parse_changes,
-    parse_directives, parse_line_range, undo_snapshot, ChangePreview, CodeChange, Directive,
-    UndoSnapshot,
+    apply_changes_with_undo, build_preview, execute_directives, parse_changes, parse_directives,
+    undo_snapshot, ChangePreview, CodeChange, Directive,
 };
-use crate::history::Conversation;
 use crate::markdown;
-use crate::runner;
-use crate::ollama::{
-    fetch_models, fetch_ps, stream_chat, unload_model, ChatMessage, MessageMetrics, RunningModel,
-};
+use crate::ollama::ChatMessage;
+use crate::runner::{self, WakeFn};
 use crate::secrets;
 use crate::theme;
 use crate::tree::TreeNode;
 use eframe::egui;
 use std::collections::BTreeMap;
+use std::ops::{Deref, DerefMut};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{self, Receiver, Sender};
-use std::time::{Duration, Instant};
+use std::sync::Arc;
+use std::time::Duration;
 
-const MAX_AUTO_FETCH_ROUNDS: usize = 3;
 const MIN_ZOOM: f32 = 0.75;
 const MAX_ZOOM: f32 = 2.0;
 const ZOOM_STEP: f32 = 0.1;
 
-enum WorkerEvent {
-    ModelsLoaded(Result<Vec<String>, String>),
-    PsLoaded(Result<Vec<RunningModel>, String>),
-    ModelUnloaded(Result<String, String>),
-    ChatToken(u64, String),
-    ChatDone(u64, Option<MessageMetrics>),
-    ChatError(u64, String),
-}
-
-#[derive(Clone)]
-struct FileSelection {
-    selected: bool,
-    line_range: String,
-    approx_tokens: usize,
-}
-
-#[derive(Clone)]
-struct OutlineItem {
-    indent: usize,
-    text: String,
+fn egui_wake(ctx: &egui::Context) -> WakeFn {
+    let c = ctx.clone();
+    Arc::new(move || c.request_repaint())
 }
 
 struct ApplyModalState {
@@ -60,190 +39,41 @@ struct PasteModalState {
     include_current_prompt: bool,
 }
 
-fn split_thinking(content: &str) -> (Vec<String>, String, bool) {
-    let mut thinking = Vec::new();
-    let mut visible = String::new();
-    let mut rest = content;
-    let mut unclosed = false;
-
-    while let Some(start) = rest.find("<think>") {
-        visible.push_str(&rest[..start]);
-        let after_open = &rest[start + "<think>".len()..];
-        if let Some(end) = after_open.find("</think>") {
-            let block = after_open[..end].trim();
-            if !block.is_empty() {
-                thinking.push(block.to_string());
-            }
-            rest = &after_open[end + "</think>".len()..];
-        } else {
-            let block = after_open.trim();
-            if !block.is_empty() {
-                thinking.push(block.to_string());
-            }
-            unclosed = true;
-            rest = "";
-            break;
-        }
-    }
-
-    visible.push_str(rest);
-    let cleaned_visible = visible.trim_start_matches(['\r', '\n']).to_string();
-    (thinking, cleaned_visible, unclosed)
-}
-
 pub struct PromptBuilderApp {
-    rt: tokio::runtime::Runtime,
-    config: AppConfig,
+    core: AppCore,
     ui_initialized: bool,
     show_api_key: bool,
     api_key_draft: String,
-    active_key_cache: String,
-    active_key_loaded_for: String,
-    models: Vec<String>,
-    running_models: Vec<RunningModel>,
-    last_ps_poll: Instant,
-
-    status: String,
-    last_metrics: Option<MessageMetrics>,
-    is_loading_models: bool,
-    is_streaming: bool,
-    active_request_id: u64,
-    chat_abort: Option<tokio::task::AbortHandle>,
-    auto_fetch_count: usize,
-
     new_preset_name: String,
-
-    project_root: Option<PathBuf>,
-    file_tree: Vec<TreeNode>,
-    selections: BTreeMap<PathBuf, FileSelection>,
-    outline: Vec<OutlineItem>,
     focus_outline_idx: Option<usize>,
-
-    conversations: Vec<Conversation>,
-    active_conv_idx: usize,
-
     apply_modal: Option<ApplyModalState>,
-    undo_stack: Vec<UndoSnapshot>,
     paste_modal: Option<PasteModalState>,
+}
 
-    tx: Sender<WorkerEvent>,
-    rx: Receiver<WorkerEvent>,
+impl Deref for PromptBuilderApp {
+    type Target = AppCore;
+    fn deref(&self) -> &Self::Target {
+        &self.core
+    }
+}
+
+impl DerefMut for PromptBuilderApp {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.core
+    }
 }
 
 impl PromptBuilderApp {
     pub fn new() -> Self {
-        let rt = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .enable_all()
-            .build()
-            .expect("Failed to create Tokio runtime");
-
-        let config = AppConfig::load();
-        let (tx, rx) = mpsc::channel();
-        let project_root = config
-            .last_project_dir
-            .clone()
-            .filter(|p| p.exists() && p.is_dir());
-
-        let file_tree = project_root
-            .as_deref()
-            .map(TreeNode::build)
-            .unwrap_or_default();
-
-        let mut conversations = Conversation::load_all();
-        if conversations.is_empty() {
-            conversations.push(Conversation::new(&config.selected_model));
-        }
-
-        let mut app = Self {
-            rt,
-            config,
+        Self {
+            core: AppCore::new(),
             ui_initialized: false,
             show_api_key: false,
             api_key_draft: String::new(),
-            active_key_cache: String::new(),
-            active_key_loaded_for: String::new(),
-            models: Vec::new(),
-            running_models: Vec::new(),
-            last_ps_poll: Instant::now(),
-            status: "Ready".to_string(),
-            last_metrics: None,
-            is_loading_models: false,
-            is_streaming: false,
-            active_request_id: 0,
-            chat_abort: None,
-            auto_fetch_count: 0,
             new_preset_name: String::new(),
-            project_root,
-            file_tree,
-            selections: BTreeMap::new(),
-            outline: vec![OutlineItem {
-                indent: 0,
-                text: String::new(),
-            }],
             focus_outline_idx: None,
-            conversations,
-            active_conv_idx: 0,
             apply_modal: None,
-            undo_stack: Vec::new(),
             paste_modal: None,
-            tx,
-            rx,
-        };
-
-        app.reload_active_key();
-        app.refresh_models(None);
-        app.refresh_ps(None);
-        app
-    }
-
-    fn reload_active_key(&mut self) {
-        let target = self.config.effective_key_url(self.config.active_url());
-        if self.active_key_loaded_for == target {
-            return;
-        }
-        self.active_key_loaded_for = target.clone();
-        match secrets::get_key(&target) {
-            Ok(Some(k)) => {
-                self.active_key_cache = k;
-                self.config.record_saved_key(&target);
-            }
-            Ok(None) => {
-                self.active_key_cache.clear();
-            }
-            Err(e) => {
-                self.active_key_cache.clear();
-                self.status = format!("Error: {e}");
-            }
-        }
-    }
-
-    fn force_reload_active_key(&mut self) {
-        self.active_key_loaded_for.clear();
-        self.reload_active_key();
-    }
-
-    pub fn set_initial_dir(&mut self, dir: PathBuf) {
-        if dir.is_dir() {
-            let resolved = std::fs::canonicalize(&dir).unwrap_or(dir);
-            self.project_root = Some(resolved);
-            self.reload_file_tree();
-        } else {
-            self.status = format!("Directory not found: {}", dir.display());
-        }
-    }
-
-    fn reload_file_tree(&mut self) {
-        self.file_tree = self
-            .project_root
-            .as_deref()
-            .map(TreeNode::build)
-            .unwrap_or_default();
-        self.selections.retain(|p, _| p.exists());
-        for (path, sel) in self.selections.iter_mut() {
-            if let Ok(m) = fs::metadata(path) {
-                sel.approx_tokens = (m.len() as usize) / 4;
-            }
         }
     }
 
@@ -258,409 +88,28 @@ impl PromptBuilderApp {
         self.config.save();
     }
 
-    fn active_conv(&self) -> &Conversation {
-        &self.conversations[self.active_conv_idx]
-    }
-
-    fn active_conv_mut(&mut self) -> &mut Conversation {
-        &mut self.conversations[self.active_conv_idx]
-    }
-
-    fn save_active_conv(&mut self) {
-        let model = self.config.selected_model.clone();
-        let conv = self.active_conv_mut();
-        conv.touch(&model);
-        conv.save();
-    }
-
-    fn new_conversation(&mut self) {
-        if !self.active_conv().messages.is_empty() {
-            self.save_active_conv();
-        }
-        let fresh = Conversation::new(&self.config.selected_model);
-        self.conversations.insert(0, fresh);
-        self.active_conv_idx = 0;
-        self.auto_fetch_count = 0;
-        self.last_metrics = None;
-        self.status = "Started new conversation".to_string();
-    }
-
-    fn delete_active_conversation(&mut self) {
-        let id = self.active_conv().id.clone();
-        Conversation::delete(&id);
-        self.conversations.remove(self.active_conv_idx);
-        if self.conversations.is_empty() {
-            self.conversations
-                .push(Conversation::new(&self.config.selected_model));
-            self.active_conv_idx = 0;
-        } else if self.active_conv_idx >= self.conversations.len() {
-            self.active_conv_idx = self.conversations.len() - 1;
-        }
-        self.auto_fetch_count = 0;
-        self.last_metrics = None;
-        self.status = "Deleted conversation".to_string();
-    }
-
     fn refresh_models(&mut self, ctx: Option<&egui::Context>) {
-        let backend = self.config.backend;
-        let url = self.config.active_url().to_string();
-        let api_key = self.active_key_cache.clone();
-        let tx = self.tx.clone();
-        let ctx_clone = ctx.cloned();
-        self.is_loading_models = true;
-        self.status = format!("Fetching models from {url}...");
-
-        self.rt.spawn(async move {
-            let res = fetch_models(backend, &url, &api_key).await;
-            let _ = tx.send(WorkerEvent::ModelsLoaded(res));
-            if let Some(c) = ctx_clone {
-                c.request_repaint();
-            }
-        });
+        self.core.refresh_models(ctx.map(egui_wake));
     }
 
     fn refresh_ps(&mut self, ctx: Option<&egui::Context>) {
-        self.last_ps_poll = Instant::now();
-        let backend = self.config.backend;
-        let url = self.config.active_url().to_string();
-        let api_key = self.active_key_cache.clone();
-        let tx = self.tx.clone();
-        let ctx_clone = ctx.cloned();
-
-        self.rt.spawn(async move {
-            let res = fetch_ps(backend, &url, &api_key).await;
-            let _ = tx.send(WorkerEvent::PsLoaded(res));
-            if let Some(c) = ctx_clone {
-                c.request_repaint();
-            }
-        });
+        self.core.refresh_ps(ctx.map(egui_wake));
     }
 
     fn trigger_unload(&mut self, ctx: &egui::Context) {
-        if self.config.backend != BackendKind::Ollama || self.config.selected_model.is_empty() {
-            return;
-        }
-        let url = self.config.ollama_url.clone();
-        let api_key = self.active_key_cache.clone();
-        let model = self.config.selected_model.clone();
-        let tx = self.tx.clone();
-        let ctx_clone = ctx.clone();
-        self.status = format!("Unloading {model}...");
-
-        self.rt.spawn(async move {
-            let res = unload_model(&url, &api_key, &model).await.map(|()| model);
-            let _ = tx.send(WorkerEvent::ModelUnloaded(res));
-            ctx_clone.request_repaint();
-        });
-    }
-
-    fn build_user_prompt(&self) -> String {
-        let mut sections = Vec::new();
-
-        if let Some(root) = &self.project_root {
-            for (path, sel) in &self.selections {
-                if !sel.selected {
-                    continue;
-                }
-                let rel = path
-                    .strip_prefix(root)
-                    .unwrap_or(path)
-                    .to_string_lossy()
-                    .replace('\\', "/");
-                let (start, end) = parse_line_range(&sel.line_range);
-                sections.push(format_file_block(root, &rel, start, end));
-            }
-        }
-
-        let outline_lines: Vec<String> = self
-            .outline
-            .iter()
-            .filter(|item| !item.text.trim().is_empty())
-            .map(|item| format!("{}- {}", "  ".repeat(item.indent), item.text.trim()))
-            .collect();
-
-        if !outline_lines.is_empty() {
-            sections.push(outline_lines.join("\n"));
-        }
-
-        sections.join("\n\n")
-    }
-
-    fn build_clipboard_prompt(&self) -> String {
-        let user_prompt = self.build_user_prompt();
-        let include_rules =
-            self.config.include_rules && !self.config.standing_rules.trim().is_empty();
-
-        match (include_rules, user_prompt.is_empty()) {
-            (true, false) => format!("{}\n\n{}", self.config.standing_rules.trim(), user_prompt),
-            (true, true) => self.config.standing_rules.trim().to_string(),
-            (false, _) => user_prompt,
-        }
-    }
-
-    fn estimate_outgoing_tokens(&self) -> usize {
-        let rules_chars = if self.config.include_rules {
-            self.config.standing_rules.len()
-        } else {
-            0
-        };
-        let files_tokens: usize = self
-            .selections
-            .values()
-            .filter(|s| s.selected)
-            .map(|s| s.approx_tokens)
-            .sum();
-        let outline_chars: usize = self.outline.iter().map(|i| i.text.len() + 4).sum();
-        (rules_chars + outline_chars) / 4 + files_tokens
-    }
-
-    fn estimate_chat_tokens(&self) -> usize {
-        let msg_chars: usize = self
-            .active_conv()
-            .messages
-            .iter()
-            .map(|m| m.content.len())
-            .sum();
-        let rules_chars = if self.config.include_rules {
-            self.config.standing_rules.len()
-        } else {
-            0
-        };
-        (msg_chars + rules_chars) / 4
-    }
-
-    fn clear_composer(&mut self) {
-        self.outline = vec![OutlineItem {
-            indent: 0,
-            text: String::new(),
-        }];
-        for sel in self.selections.values_mut() {
-            sel.selected = false;
-        }
+        self.core.trigger_unload(Some(egui_wake(ctx)));
     }
 
     fn trigger_send(&mut self, ctx: &egui::Context) {
-        if self.is_streaming {
-            return;
-        }
-        if self.config.selected_model.is_empty() {
-            self.status = "Error: Select a model first.".to_string();
-            return;
-        }
-        let prompt = self.build_user_prompt();
-        if prompt.trim().is_empty() {
-            return;
-        }
-        self.auto_fetch_count = 0;
-        self.active_conv_mut().messages.push(ChatMessage {
-            role: "user".to_string(),
-            content: prompt,
-            metrics: None,
-        });
-        self.save_active_conv();
-        self.clear_composer();
-        self.send_to_backend(ctx);
-    }
-
-    fn stop_streaming(&mut self) {
-        if !self.is_streaming {
-            return;
-        }
-        if let Some(handle) = self.chat_abort.take() {
-            handle.abort();
-        }
-        self.active_request_id = self.active_request_id.wrapping_add(1);
-        self.is_streaming = false;
-        if let Some(last) = self.active_conv_mut().messages.last_mut() {
-            if last.role == "assistant" {
-                if last.content.is_empty() {
-                    last.content = "[Stopped]".to_string();
-                } else {
-                    last.content.push_str("\n\n[Stopped]");
-                }
-            }
-        }
-        self.save_active_conv();
-        self.status = "Stopped by user (connection closed)".to_string();
+        self.core.trigger_send(Some(egui_wake(ctx)));
     }
 
     fn send_to_backend(&mut self, ctx: &egui::Context) {
-        if self.config.selected_model.is_empty() {
-            self.status = "Error: Select a model first.".to_string();
-            return;
-        }
-
-        let mut messages = Vec::new();
-        if self.config.include_rules && !self.config.standing_rules.trim().is_empty() {
-            messages.push(ChatMessage {
-                role: "system".to_string(),
-                content: self.config.standing_rules.clone(),
-                metrics: None,
-            });
-        }
-        messages.extend(self.active_conv().messages.clone());
-
-        self.active_conv_mut().messages.push(ChatMessage {
-            role: "assistant".to_string(),
-            content: String::new(),
-            metrics: None,
-        });
-
-        self.active_request_id = self.active_request_id.wrapping_add(1);
-        let req_id = self.active_request_id;
-
-        let backend = self.config.backend;
-        let url = self.config.active_url().to_string();
-        let api_key = self.active_key_cache.clone();
-        let model = self.config.selected_model.clone();
-        let keep_alive = self.config.keep_alive.clone();
-        let opts = self.config.model_options.clone();
-        let tx = self.tx.clone();
-        let ctx_clone = ctx.clone();
-
-        self.is_streaming = true;
-        self.status = format!("Waiting for {model} at {url}...");
-
-        let join = self.rt.spawn(async move {
-            let res = stream_chat(
-                backend,
-                &url,
-                &api_key,
-                &model,
-                &keep_alive,
-                &opts,
-                &messages,
-                |token| {
-                    let _ = tx.send(WorkerEvent::ChatToken(req_id, token));
-                    ctx_clone.request_repaint();
-                },
-            )
-            .await;
-            match res {
-                Ok(metrics) => {
-                    let _ = tx.send(WorkerEvent::ChatDone(req_id, metrics));
-                }
-                Err(e) => {
-                    let _ = tx.send(WorkerEvent::ChatError(req_id, e));
-                }
-            }
-            ctx_clone.request_repaint();
-        });
-        self.chat_abort = Some(join.abort_handle());
+        self.core.send_to_backend(Some(egui_wake(ctx)));
     }
 
     fn poll_events(&mut self, ctx: &egui::Context) {
-        while let Ok(ev) = self.rx.try_recv() {
-            match ev {
-                WorkerEvent::ModelsLoaded(Ok(models)) => {
-                    self.is_loading_models = false;
-                    self.models = models;
-                    if self.config.selected_model.is_empty()
-                        || !self.models.contains(&self.config.selected_model)
-                    {
-                        if let Some(first) = self.models.first() {
-                            self.config.selected_model = first.clone();
-                        }
-                    }
-                    self.status = format!("Loaded {} model(s)", self.models.len());
-                }
-                WorkerEvent::ModelsLoaded(Err(e)) => {
-                    self.is_loading_models = false;
-                    self.status = format!("Backend error: {e}");
-                }
-                WorkerEvent::PsLoaded(Ok(running)) => {
-                    self.running_models = running;
-                }
-                WorkerEvent::PsLoaded(Err(_)) => {
-                    self.running_models.clear();
-                }
-                WorkerEvent::ModelUnloaded(Ok(model)) => {
-                    self.status = format!("Unloaded {model}");
-                    self.refresh_ps(Some(ctx));
-                }
-                WorkerEvent::ModelUnloaded(Err(e)) => {
-                    self.status = format!("Error: {e}");
-                }
-                WorkerEvent::ChatToken(req_id, tok) => {
-                    if req_id != self.active_request_id {
-                        continue;
-                    }
-                    self.status = format!("Streaming from {}...", self.config.selected_model);
-                    if let Some(last) = self.active_conv_mut().messages.last_mut() {
-                        last.content.push_str(&tok);
-                    }
-                }
-                WorkerEvent::ChatDone(req_id, metrics) => {
-                    if req_id != self.active_request_id {
-                        continue;
-                    }
-                    self.is_streaming = false;
-                    self.chat_abort = None;
-                    if let Some(last) = self.active_conv_mut().messages.last_mut() {
-                        last.metrics = metrics.clone();
-                    }
-                    self.last_metrics = metrics;
-                    self.save_active_conv();
-                    self.status = "Done".to_string();
-                    self.refresh_ps(Some(ctx));
-                    self.maybe_handle_directives(ctx);
-                }
-                WorkerEvent::ChatError(req_id, e) => {
-                    if req_id != self.active_request_id {
-                        continue;
-                    }
-                    self.is_streaming = false;
-                    self.chat_abort = None;
-                    self.status = format!("Error: {e}");
-                    if let Some(last) = self.active_conv_mut().messages.last_mut() {
-                        if last.content.is_empty() {
-                            last.content = format!("[Error: {e}]");
-                        }
-                    }
-                    self.save_active_conv();
-                }
-            }
-        }
-    }
-
-    fn maybe_handle_directives(&mut self, ctx: &egui::Context) {
-        let Some(root) = self.project_root.clone() else {
-            return;
-        };
-        let Some(last) = self.active_conv().messages.last() else {
-            return;
-        };
-        if last.role != "assistant" {
-            return;
-        }
-
-        let directives = parse_directives(&last.content);
-        if directives.is_empty() {
-            return;
-        }
-
-        if !self.config.auto_fetch {
-            self.status = format!(
-                "LLM requested {} file/list item(s) — click Fulfill & Send or Fulfill & Copy in transcript",
-                directives.len()
-            );
-            return;
-        }
-
-        if self.auto_fetch_count >= MAX_AUTO_FETCH_ROUNDS {
-            self.status = format!("Stopped after {MAX_AUTO_FETCH_ROUNDS} auto-fetch rounds.");
-            return;
-        }
-
-        self.auto_fetch_count += 1;
-        let payload = execute_directives(&root, &directives);
-        self.active_conv_mut().messages.push(ChatMessage {
-            role: "user".to_string(),
-            content: payload,
-            metrics: None,
-        });
-        self.save_active_conv();
-        self.send_to_backend(ctx);
+        self.core.poll_events(Some(egui_wake(ctx)));
     }
 
     fn render_tree_nodes(
@@ -714,11 +163,11 @@ impl eframe::App for PromptBuilderApp {
         if !self.ui_initialized {
             theme::setup_fonts(ctx);
             self.apply_theme(ctx);
-            ctx.set_zoom_factor(self.config.zoom_factor);
+            ctx.set_zoom_factor(self.core.config.zoom_factor);
             self.ui_initialized = true;
         } else {
             let current_zoom = ctx.zoom_factor();
-            if (current_zoom - self.config.zoom_factor).abs() > 0.005 {
+            if (current_zoom - self.core.config.zoom_factor).abs() > 0.005 {
                 self.set_zoom(ctx, current_zoom);
             }
         }
@@ -740,8 +189,8 @@ impl eframe::App for PromptBuilderApp {
             }
         }
 
-        let is_ollama = self.config.backend == BackendKind::Ollama;
-        let pal = theme::palette(self.config.dark_mode);
+        let is_ollama = self.core.config.backend == BackendKind::Ollama;
+        let pal = theme::palette(self.core.config.dark_mode);
 
         // Top Header Bar
         let header_frame = egui::Frame::side_top_panel(&ctx.style())
@@ -751,37 +200,37 @@ impl eframe::App for PromptBuilderApp {
             .show(ctx, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     // Backend switcher
-                    let prev_backend = self.config.backend;
+                    let prev_backend = self.core.config.backend;
                     egui::ComboBox::from_id_salt("backend_selector")
                         .width(128.0)
-                        .selected_text(self.config.backend.label())
+                        .selected_text(self.core.config.backend.label())
                         .show_ui(ui, |ui| {
                             for kind in BackendKind::ALL {
-                                ui.selectable_value(&mut self.config.backend, kind, kind.label());
+                                ui.selectable_value(&mut self.core.config.backend, kind, kind.label());
                             }
                         });
-                    if self.config.backend != prev_backend {
-                        self.config.save();
+                    if self.core.config.backend != prev_backend {
+                        self.core.config.save();
                         self.api_key_draft.clear();
                         self.reload_active_key();
-                        self.models.clear();
+                        self.core.models.clear();
                         self.running_models.clear();
                         self.refresh_models(Some(ctx));
                         self.refresh_ps(Some(ctx));
                     }
 
                     let url_resp = ui.add(
-                        egui::TextEdit::singleline(self.config.active_url_mut())
+                        egui::TextEdit::singleline(self.core.config.active_url_mut())
                             .desired_width(175.0),
                     );
                     if url_resp.lost_focus() {
-                        self.config.save();
+                        self.core.config.save();
                         self.api_key_draft.clear();
                         self.reload_active_key();
                     }
 
                     if ui.button("Refresh").clicked() {
-                        self.config.save();
+                        self.core.config.save();
                         self.reload_active_key();
                         self.refresh_models(Some(ctx));
                         self.refresh_ps(Some(ctx));
@@ -789,20 +238,20 @@ impl eframe::App for PromptBuilderApp {
 
                     ui.separator();
                     ui.label("Model:");
-                    let prev_model = self.config.selected_model.clone();
+                    let prev_model = self.core.config.selected_model.clone();
                     egui::ComboBox::from_id_salt("model_selector")
-                        .selected_text(if self.config.selected_model.is_empty() {
+                        .selected_text(if self.core.config.selected_model.is_empty() {
                             "(none)"
                         } else {
-                            &self.config.selected_model
+                            &self.core.config.selected_model
                         })
                         .show_ui(ui, |ui| {
-                            for m in &self.models {
-                                ui.selectable_value(&mut self.config.selected_model, m.clone(), m);
+                            for m in &self.core.models {
+                                ui.selectable_value(&mut self.core.config.selected_model, m.clone(), m);
                             }
                         });
-                    if self.config.selected_model != prev_model {
-                        self.config.save();
+                    if self.core.config.selected_model != prev_model {
+                        self.core.config.save();
                     }
 
                     let unload_tip = if is_ollama {
@@ -814,7 +263,7 @@ impl eframe::App for PromptBuilderApp {
                         .add_enabled(
                             is_ollama
                                 && !self.is_streaming
-                                && !self.config.selected_model.is_empty(),
+                                && !self.core.config.selected_model.is_empty(),
                             egui::Button::new("Unload"),
                         )
                         .on_hover_text(unload_tip)
@@ -913,10 +362,10 @@ impl eframe::App for PromptBuilderApp {
                     }
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let cur_norm = secrets::normalize_url(self.config.active_url());
-                        let linked_target = self.config.linked_target(&cur_norm).map(str::to_string);
-                        let has_own_key = linked_target.is_none() && self.config.has_saved_key(&cur_norm);
-                        let other_key_urls: Vec<String> = self
+                        let cur_norm = secrets::normalize_url(self.core.config.active_url());
+                        let linked_target = self.core.config.linked_target(&cur_norm).map(str::to_string);
+                        let has_own_key = linked_target.is_none() && self.core.config.has_saved_key(&cur_norm);
+                        let other_key_urls: Vec<String> = self.core
                             .config
                             .saved_key_urls
                             .iter()
@@ -930,8 +379,8 @@ impl eframe::App for PromptBuilderApp {
                                 .on_hover_text("Stop reusing this URL's key")
                                 .clicked()
                             {
-                                self.config.key_links.remove(&cur_norm);
-                                self.config.save();
+                                self.core.config.key_links.remove(&cur_norm);
+                                self.core.config.save();
                                 self.force_reload_active_key();
                                 self.refresh_models(Some(ctx));
                                 self.refresh_ps(Some(ctx));
@@ -951,8 +400,8 @@ impl eframe::App for PromptBuilderApp {
                             {
                                 match secrets::delete_key(&cur_norm) {
                                     Ok(()) => {
-                                        self.config.remove_saved_key(&cur_norm);
-                                        self.config.save();
+                                        self.core.config.remove_saved_key(&cur_norm);
+                                        self.core.config.save();
                                         self.api_key_draft.clear();
                                         self.force_reload_active_key();
                                         self.status = "Removed API key from OS Keychain".to_string();
@@ -1004,8 +453,8 @@ impl eframe::App for PromptBuilderApp {
                             if (save_clicked || enter_pressed) && !self.api_key_draft.trim().is_empty() {
                                 match secrets::set_key(&cur_norm, &self.api_key_draft) {
                                     Ok(()) => {
-                                        self.config.record_saved_key(&cur_norm);
-                                        self.config.save();
+                                        self.core.config.record_saved_key(&cur_norm);
+                                        self.core.config.save();
                                         self.api_key_draft.clear();
                                         self.force_reload_active_key();
                                         self.status = "Saved API key to OS Keychain".to_string();
@@ -1041,13 +490,13 @@ impl eframe::App for PromptBuilderApp {
                             if chosen != linked_target {
                                 match chosen {
                                     Some(target) => {
-                                        self.config.key_links.insert(cur_norm.clone(), target);
+                                        self.core.config.key_links.insert(cur_norm.clone(), target);
                                     }
                                     None => {
-                                        self.config.key_links.remove(&cur_norm);
+                                        self.core.config.key_links.remove(&cur_norm);
                                     }
                                 }
-                                self.config.save();
+                                self.core.config.save();
                                 self.api_key_draft.clear();
                                 self.force_reload_active_key();
                                 self.refresh_models(Some(ctx));
@@ -1089,7 +538,7 @@ impl eframe::App for PromptBuilderApp {
                     }
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let theme_label = if self.config.dark_mode {
+                        let theme_label = if self.core.config.dark_mode {
                             "☀ Light"
                         } else {
                             "🌙 Dark"
@@ -1099,9 +548,9 @@ impl eframe::App for PromptBuilderApp {
                             .on_hover_text("Toggle light/dark theme")
                             .clicked()
                         {
-                            self.config.dark_mode = !self.config.dark_mode;
+                            self.core.config.dark_mode = !self.core.config.dark_mode;
                             self.apply_theme(ctx);
-                            self.config.save();
+                            self.core.config.save();
                         }
 
                         ui.separator();
@@ -1112,10 +561,10 @@ impl eframe::App for PromptBuilderApp {
                             "Zoom (Ctrl+ / Ctrl- / Ctrl+0)"
                         };
                         if ui.small_button("A+").on_hover_text(zoom_hint).clicked() {
-                            let next = self.config.zoom_factor + ZOOM_STEP;
+                            let next = self.core.config.zoom_factor + ZOOM_STEP;
                             self.set_zoom(ctx, next);
                         }
-                        let pct = (self.config.zoom_factor * 100.0).round() as i32;
+                        let pct = (self.core.config.zoom_factor * 100.0).round() as i32;
                         if ui
                             .small_button(format!("{pct}%"))
                             .on_hover_text("Reset zoom to 100%")
@@ -1124,7 +573,7 @@ impl eframe::App for PromptBuilderApp {
                             self.set_zoom(ctx, 1.0);
                         }
                         if ui.small_button("A-").on_hover_text(zoom_hint).clicked() {
-                            let next = self.config.zoom_factor - ZOOM_STEP;
+                            let next = self.core.config.zoom_factor - ZOOM_STEP;
                             self.set_zoom(ctx, next);
                         }
 
@@ -1170,7 +619,7 @@ impl eframe::App for PromptBuilderApp {
             });
 
         // Left Column: Standing Rules + Model Options + Project Tree + Outline Editor + Copy/Send/Stop
-        if was_streaming_before_poll && !self.is_streaming && self.config.notify_on_complete {
+        if was_streaming_before_poll && !self.is_streaming && self.core.config.notify_on_complete {
             let is_focused = ctx.input(|i| i.viewport().focused.unwrap_or(true));
             if !is_focused {
                 ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(
@@ -1223,11 +672,11 @@ impl eframe::App for PromptBuilderApp {
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
                             ui.label("Preset:");
-                            let mut selected_preset = self.config.active_preset.clone();
+                            let mut selected_preset = self.core.config.active_preset.clone();
                             egui::ComboBox::from_id_salt("preset_selector")
                                 .selected_text(&selected_preset)
                                 .show_ui(ui, |ui| {
-                                    for p in &self.config.rule_presets {
+                                    for p in &self.core.config.rule_presets {
                                         ui.selectable_value(
                                             &mut selected_preset,
                                             p.name.clone(),
@@ -1235,16 +684,16 @@ impl eframe::App for PromptBuilderApp {
                                         );
                                     }
                                 });
-                            if selected_preset != self.config.active_preset {
-                                if let Some(found) = self
+                            if selected_preset != self.core.config.active_preset {
+                                if let Some(found) = self.core
                                     .config
                                     .rule_presets
                                     .iter()
                                     .find(|p| p.name == selected_preset)
                                 {
-                                    self.config.standing_rules = found.content.clone();
-                                    self.config.active_preset = selected_preset;
-                                    self.config.save();
+                                    self.core.config.standing_rules = found.content.clone();
+                                    self.core.config.active_preset = selected_preset;
+                                    self.core.config.save();
                                 }
                             }
 
@@ -1253,43 +702,43 @@ impl eframe::App for PromptBuilderApp {
                                 .on_hover_text("Reset built-in presets to defaults")
                                 .clicked()
                             {
-                                self.config.rule_presets = default_rule_presets();
-                                self.config.active_preset = "Coding (XML)".to_string();
-                                self.config.standing_rules = CODING_XML_RULES.to_string();
-                                self.config.save();
+                                self.core.config.rule_presets = default_rule_presets();
+                                self.core.config.active_preset = "Coding (XML)".to_string();
+                                self.core.config.standing_rules = CODING_XML_RULES.to_string();
+                                self.core.config.save();
                             }
 
                             let is_builtin = matches!(
-                                self.config.active_preset.as_str(),
+                                self.core.config.active_preset.as_str(),
                                 "Coding (XML)" | "Code Review" | "Plain Chat"
                             );
                             if !is_builtin && ui.small_button("Delete").clicked() {
-                                let name = self.config.active_preset.clone();
-                                self.config.rule_presets.retain(|p| p.name != name);
-                                if let Some(first) = self.config.rule_presets.first() {
-                                    self.config.active_preset = first.name.clone();
-                                    self.config.standing_rules = first.content.clone();
+                                let name = self.core.config.active_preset.clone();
+                                self.core.config.rule_presets.retain(|p| p.name != name);
+                                if let Some(first) = self.core.config.rule_presets.first() {
+                                    self.core.config.active_preset = first.name.clone();
+                                    self.core.config.standing_rules = first.content.clone();
                                 }
-                                self.config.save();
+                                self.core.config.save();
                             }
                         });
 
                         let resp = ui.add(
-                            egui::TextEdit::multiline(&mut self.config.standing_rules)
+                            egui::TextEdit::multiline(&mut self.core.config.standing_rules)
                                 .desired_rows(7)
                                 .desired_width(f32::INFINITY)
                                 .font(egui::TextStyle::Monospace),
                         );
                         if resp.changed() {
-                            if let Some(p) = self
+                            if let Some(p) = self.core
                                 .config
                                 .rule_presets
                                 .iter_mut()
-                                .find(|p| p.name == self.config.active_preset)
+                                .find(|p| p.name == self.core.config.active_preset)
                             {
-                                p.content = self.config.standing_rules.clone();
+                                p.content = self.core.config.standing_rules.clone();
                             }
-                            self.config.save();
+                            self.core.config.save();
                         }
 
                         ui.horizontal(|ui| {
@@ -1301,22 +750,22 @@ impl eframe::App for PromptBuilderApp {
                             if ui.small_button("+ Save As").clicked() {
                                 let name = self.new_preset_name.trim().to_string();
                                 if !name.is_empty() {
-                                    if let Some(existing) = self
+                                    if let Some(existing) = self.core
                                         .config
                                         .rule_presets
                                         .iter_mut()
                                         .find(|p| p.name == name)
                                     {
-                                        existing.content = self.config.standing_rules.clone();
+                                        existing.content = self.core.config.standing_rules.clone();
                                     } else {
-                                        self.config.rule_presets.push(RulePreset {
+                                        self.core.config.rule_presets.push(RulePreset {
                                             name: name.clone(),
-                                            content: self.config.standing_rules.clone(),
+                                            content: self.core.config.standing_rules.clone(),
                                         });
                                     }
-                                    self.config.active_preset = name;
+                                    self.core.config.active_preset = name;
                                     self.new_preset_name.clear();
-                                    self.config.save();
+                                    self.core.config.save();
                                 }
                             }
                         });
@@ -1333,11 +782,11 @@ impl eframe::App for PromptBuilderApp {
                                 ui.label("Context (num_ctx):").on_disabled_hover_text(
                                     "Set context size via llamafile launch flags (-c)",
                                 );
-                                let ctx_label = match self.config.model_options.num_ctx {
+                                let ctx_label = match self.core.config.model_options.num_ctx {
                                     None => "Default".to_string(),
                                     Some(n) => format!("{n}"),
                                 };
-                                let prev = self.config.model_options.num_ctx;
+                                let prev = self.core.config.model_options.num_ctx;
                                 egui::ComboBox::from_id_salt("num_ctx_selector")
                                     .width(90.0)
                                     .selected_text(ctx_label)
@@ -1355,33 +804,33 @@ impl eframe::App for PromptBuilderApp {
                                                 Some(n) => format!("{n}"),
                                             };
                                             ui.selectable_value(
-                                                &mut self.config.model_options.num_ctx,
+                                                &mut self.core.config.model_options.num_ctx,
                                                 opt,
                                                 lbl,
                                             );
                                         }
                                     });
-                                if self.config.model_options.num_ctx != prev {
+                                if self.core.config.model_options.num_ctx != prev {
                                     changed = true;
                                 }
 
                                 ui.separator();
                                 ui.label("Think:")
                                     .on_disabled_hover_text("Ollama-only think toggle");
-                                let prev_think = self.config.model_options.think;
+                                let prev_think = self.core.config.model_options.think;
                                 egui::ComboBox::from_id_salt("think_selector")
                                     .width(75.0)
-                                    .selected_text(self.config.model_options.think.label())
+                                    .selected_text(self.core.config.model_options.think.label())
                                     .show_ui(ui, |ui| {
                                         for mode in ThinkMode::ALL {
                                             ui.selectable_value(
-                                                &mut self.config.model_options.think,
+                                                &mut self.core.config.model_options.think,
                                                 mode,
                                                 mode.label(),
                                             );
                                         }
                                     });
-                                if self.config.model_options.think != prev_think {
+                                if self.core.config.model_options.think != prev_think {
                                     changed = true;
                                 }
                             });
@@ -1390,7 +839,7 @@ impl eframe::App for PromptBuilderApp {
                         ui.horizontal(|ui| {
                             if ui
                                 .checkbox(
-                                    &mut self.config.model_options.use_temperature,
+                                    &mut self.core.config.model_options.use_temperature,
                                     "Temp:",
                                 )
                                 .changed()
@@ -1399,9 +848,9 @@ impl eframe::App for PromptBuilderApp {
                             }
                             if ui
                                 .add_enabled(
-                                    self.config.model_options.use_temperature,
+                                    self.core.config.model_options.use_temperature,
                                     egui::DragValue::new(
-                                        &mut self.config.model_options.temperature,
+                                        &mut self.core.config.model_options.temperature,
                                     )
                                     .speed(0.05)
                                     .range(0.0..=2.0),
@@ -1414,7 +863,7 @@ impl eframe::App for PromptBuilderApp {
                             ui.separator();
                             if ui
                                 .checkbox(
-                                    &mut self.config.model_options.use_repeat_penalty,
+                                    &mut self.core.config.model_options.use_repeat_penalty,
                                     "Repeat Penalty:",
                                 )
                                 .changed()
@@ -1423,9 +872,9 @@ impl eframe::App for PromptBuilderApp {
                             }
                             if ui
                                 .add_enabled(
-                                    self.config.model_options.use_repeat_penalty,
+                                    self.core.config.model_options.use_repeat_penalty,
                                     egui::DragValue::new(
-                                        &mut self.config.model_options.repeat_penalty,
+                                        &mut self.core.config.model_options.repeat_penalty,
                                     )
                                     .speed(0.02)
                                     .range(1.0..=2.0),
@@ -1438,11 +887,11 @@ impl eframe::App for PromptBuilderApp {
 
                         ui.horizontal(|ui| {
                             ui.label("Max Tokens:");
-                            let pred_label = match self.config.model_options.num_predict {
+                            let pred_label = match self.core.config.model_options.num_predict {
                                 None => "Default".to_string(),
                                 Some(n) => format!("{n}"),
                             };
-                            let prev_pred = self.config.model_options.num_predict;
+                            let prev_pred = self.core.config.model_options.num_predict;
                             egui::ComboBox::from_id_salt("num_predict_selector")
                                 .width(85.0)
                                 .selected_text(pred_label)
@@ -1460,28 +909,28 @@ impl eframe::App for PromptBuilderApp {
                                             Some(n) => format!("{n}"),
                                         };
                                         ui.selectable_value(
-                                            &mut self.config.model_options.num_predict,
+                                            &mut self.core.config.model_options.num_predict,
                                             opt,
                                             lbl,
                                         );
                                     }
                                 });
-                            if self.config.model_options.num_predict != prev_pred {
+                            if self.core.config.model_options.num_predict != prev_pred {
                                 changed = true;
                             }
 
                             if ui.small_button("Coding Preset").clicked() {
-                                self.config.model_options.apply_coding_preset();
+                                self.core.config.model_options.apply_coding_preset();
                                 changed = true;
                             }
                             if ui.small_button("Reset").clicked() {
-                                self.config.model_options = ModelOptions::default();
+                                self.core.config.model_options = ModelOptions::default();
                                 changed = true;
                             }
                         });
 
                         if changed {
-                            self.config.save();
+                            self.core.config.save();
                         }
                     });
 
@@ -1497,7 +946,7 @@ impl eframe::App for PromptBuilderApp {
                         true,
                     );
                 let selected_file_count =
-                    self.selections.values().filter(|s| s.selected).count();
+                    self.core.selections.values().filter(|s| s.selected).count();
 
                 ui.horizontal(|ui| {
                     tree_collapse.show_toggle_button(
@@ -1527,10 +976,10 @@ impl eframe::App for PromptBuilderApp {
                     {
                         if let Some(folder) = rfd::FileDialog::new().pick_folder() {
                             self.project_root = Some(folder.clone());
-                            self.config.last_project_dir = Some(folder);
-                            self.selections.clear();
+                            self.core.config.last_project_dir = Some(folder);
+                            self.core.selections.clear();
                             self.reload_file_tree();
-                            self.config.save();
+                            self.core.config.save();
                         }
                     }
                     if ui
@@ -1559,13 +1008,13 @@ impl eframe::App for PromptBuilderApp {
                         .show(ui, |ui| {
                             ui.set_min_width(ui.available_width());
                             if self.project_root.is_some() {
-                                if self.file_tree.is_empty() {
+                                if self.core.file_tree.is_empty() {
                                     ui.label(egui::RichText::new("(empty folder)").weak());
                                 } else {
                                     Self::render_tree_nodes(
                                         ui,
-                                        &self.file_tree,
-                                        &mut self.selections,
+                                        &self.core.file_tree,
+                                        &mut self.core.selections,
                                     );
                                 }
                             } else {
@@ -1739,11 +1188,11 @@ impl eframe::App for PromptBuilderApp {
                 // Include Rules (wired to Copy AND Send) + Copy (left) | Send / Stop (right)
                 ui.horizontal(|ui| {
                     if ui
-                        .checkbox(&mut self.config.include_rules, "Include Rules")
+                        .checkbox(&mut self.core.config.include_rules, "Include Rules")
                         .on_hover_text("Include Standing Rules on both Copy and Send")
                         .changed()
                     {
-                        self.config.save();
+                        self.core.config.save();
                     }
 
                     if ui
@@ -1776,7 +1225,7 @@ impl eframe::App for PromptBuilderApp {
                                 self.stop_streaming();
                             }
                         } else {
-                            let can_send = !self.config.selected_model.is_empty();
+                            let can_send = !self.core.config.selected_model.is_empty();
                             let send_tooltip = if cfg!(target_os = "macos") {
                                 "Send prompt (⌘+Enter)"
                             } else {
@@ -1813,13 +1262,13 @@ impl eframe::App for PromptBuilderApp {
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui
-                            .checkbox(&mut self.config.auto_fetch, "Auto-fetch")
+                            .checkbox(&mut self.core.config.auto_fetch, "Auto-fetch")
                             .on_hover_text(
                                 "Automatically fulfill <file> / <list> requests and send back to the LLM; uncheck to approve manually",
                             )
                             .changed()
                         {
-                            self.config.save();
+                            self.core.config.save();
                         }
                     });
                 });
@@ -1834,7 +1283,7 @@ impl eframe::App for PromptBuilderApp {
         let mut rewind_msg_idx: Option<usize> = None;
         let msg_count = self.active_conv().messages.len();
         let is_streaming = self.is_streaming;
-        let has_model = !self.config.selected_model.is_empty();
+        let has_model = !self.core.config.selected_model.is_empty();
 
         let center_frame = egui::Frame::central_panel(&ctx.style())
             .inner_margin(egui::Margin::symmetric(14.0, 10.0));
@@ -1850,46 +1299,46 @@ impl eframe::App for PromptBuilderApp {
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui
-                            .checkbox(&mut self.config.hide_thinking, "Hide Thinking")
+                            .checkbox(&mut self.core.config.hide_thinking, "Hide Thinking")
                             .on_hover_text(
                                 "Collapse <think>...</think> reasoning blocks in assistant replies",
                             )
                             .changed()
                         {
-                            self.config.save();
+                            self.core.config.save();
                         }
                         if ui
-                            .checkbox(&mut self.config.render_markdown, "Markdown")
+                            .checkbox(&mut self.core.config.render_markdown, "Markdown")
                             .on_hover_text(
                                 "Render assistant replies as formatted Markdown (uncheck for Raw view)",
                             )
                             .changed()
                         {
-                            self.config.save();
+                            self.core.config.save();
                         }
                         if ui
-                            .checkbox(&mut self.config.syntax_highlight, "Syntax")
+                            .checkbox(&mut self.core.config.syntax_highlight, "Syntax")
                             .on_hover_text(
                                 "Highlight recognized languages in Markdown and <write>/<edit> blocks",
                             )
                             .changed()
                         {
-                            self.config.save();
+                            self.core.config.save();
                         }
                         if ui
-                            .checkbox(&mut self.config.notify_on_complete, "Notify")
+                            .checkbox(&mut self.core.config.notify_on_complete, "Notify")
                             .on_hover_text(
                                 "Bounce Dock / flash taskbar when a response finishes while unfocused",
                             )
                             .changed()
                         {
-                            self.config.save();
+                            self.core.config.save();
                         }
                     });
                 });
-                let hide_thinking = self.config.hide_thinking;
-                let global_markdown = self.config.render_markdown;
-                let syntax_highlight = self.config.syntax_highlight;
+                let hide_thinking = self.core.config.hide_thinking;
+                let global_markdown = self.core.config.render_markdown;
+                let syntax_highlight = self.core.config.syntax_highlight;
                 let active_root = self.project_root.clone();
                 let can_send_output = !self.is_streaming;
                 ui.add_space(4.0);
