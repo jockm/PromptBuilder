@@ -223,6 +223,16 @@ impl PromptBuilderApp {
         self.reload_active_key();
     }
 
+    pub fn set_initial_dir(&mut self, dir: PathBuf) {
+        if dir.is_dir() {
+            let resolved = std::fs::canonicalize(&dir).unwrap_or(dir);
+            self.project_root = Some(resolved);
+            self.reload_file_tree();
+        } else {
+            self.status = format!("Directory not found: {}", dir.display());
+        }
+    }
+
     fn reload_file_tree(&mut self) {
         self.file_tree = self
             .project_root
@@ -2588,7 +2598,10 @@ fn render_run_cards(
                                     state.running = Some(runner::spawn_command(
                                         state.command.clone(),
                                         root.to_path_buf(),
-                                        Some(ui.ctx().clone()),
+                                        Some(std::sync::Arc::new({
+                                            let ctx = ui.ctx().clone();
+                                            move || ctx.request_repaint()
+                                        })),
                                     ));
                                 }
                             }

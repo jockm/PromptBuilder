@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use eframe::egui;
+pub type WakeFn = Arc<dyn Fn() + Send + Sync>;
 
 const MAX_CAPTURE_BYTES: usize = 2 * 1024 * 1024; // 2 MB safety cap
 
@@ -322,7 +322,7 @@ fn spawn_pipe_reader<R: std::io::Read + Send + 'static>(
     pipe: R,
     shared: Arc<Mutex<String>>,
     truncated: Arc<AtomicBool>,
-    ctx: Option<egui::Context>,
+    wake: Option<WakeFn>,
 ) -> thread::JoinHandle<()> {
     thread::spawn(move || {
         let mut reader = BufReader::new(pipe);
@@ -352,8 +352,8 @@ fn spawn_pipe_reader<R: std::io::Read + Send + 'static>(
                             truncated.store(true, Ordering::Relaxed);
                         }
                     }
-                    if let Some(ref c) = ctx {
-                        c.request_repaint();
+                    if let Some(ref w) = wake {
+                        w();
                     }
                 }
                 Err(_) => break,
@@ -365,7 +365,7 @@ fn spawn_pipe_reader<R: std::io::Read + Send + 'static>(
 pub fn spawn_command(
     command: String,
     cwd: PathBuf,
-    ctx: Option<egui::Context>,
+    wake: Option<WakeFn>,
 ) -> RunningCommand {
     let cancel = Arc::new(AtomicBool::new(false));
     let live_output = Arc::new(Mutex::new(String::new()));
@@ -398,8 +398,8 @@ pub fn spawn_command(
                         error: Some(format!("Failed to start command: {e}")),
                     });
                 }
-                if let Some(ref c) = ctx {
-                    c.request_repaint();
+                if let Some(ref w) = wake {
+                    w();
                 }
                 return;
             }
@@ -407,10 +407,10 @@ pub fn spawn_command(
 
         let truncated = Arc::new(AtomicBool::new(false));
         let out_handle = child.stdout.take().map(|p| {
-            spawn_pipe_reader(p, Arc::clone(&live_output), Arc::clone(&truncated), ctx.clone())
+            spawn_pipe_reader(p, Arc::clone(&live_output), Arc::clone(&truncated), wake.clone())
         });
         let err_handle = child.stderr.take().map(|p| {
-            spawn_pipe_reader(p, Arc::clone(&live_output), Arc::clone(&truncated), ctx.clone())
+            spawn_pipe_reader(p, Arc::clone(&live_output), Arc::clone(&truncated), wake.clone())
         });
 
         let mut killed = false;
@@ -459,8 +459,8 @@ pub fn spawn_command(
                 error: wait_err,
             });
         }
-        if let Some(ref c) = ctx {
-            c.request_repaint();
+        if let Some(ref w) = wake {
+            w();
         }
     });
 
