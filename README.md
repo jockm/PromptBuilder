@@ -4,7 +4,13 @@ A lightweight, native Rust workbench—with both an **`egui` desktop GUI** and a
 
 ## Screenshot
 
+### GUI
+
 ![App Screenshot](screenshots/screenshot.png)
+
+### TUI
+
+![Screenshot of TUI](screenshots/tuishot.png)
 
 ## Motivation
 This project came from an attempts to use [Ollama](https://ollama.com) and [Llamafile](https://docs.mozilla.ai/llamafile) to supppliment paid LLM usage.  After trying OpenCode, Aider, and others it became clear the more successful approach on limited hardware would be to create as thin of a shell as possible between the user and the LLM. Since llamafile is OpenAI compatible, support for OpenAI came along "for free".  It attempts to encourage the user to write simpler, more directed, outline prompts, formalizes how replies should be presented, keeps the user in control of writing files to disk, and what commands can be run on the local system.
