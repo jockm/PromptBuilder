@@ -6,6 +6,11 @@ A lightweight, native Rust (`egui`) desktop workbench for building structured LL
 
 ![App Screenshot](screenshots/screenshot.png)
 
+## Motivation
+This project came from an attempts to use [Ollama](https://ollama.com) and [Llamafile](https://docs.mozilla.ai/llamafile) to supppliment paid LLM usage.  After trying OpenCode, Aider, and others it became clear the more successful approach on limited hardware would be to create as thin of a shell as possible between the user and the LLM. Since llamafile is OpenAI compatible, support for OpenAI came along "for free".  It attempts to encourage the user to write simpler, more directed, outline prompts, formalizes how replies should be presented, keeps the user in control of writing files to disk, and what commands can be run on the local system.
+
+The experiment proved to be reasonably successful, so more features and niceties were added, and the project is shared with the world under a a [BSD 2-Clause License](LICENSE). 
+
 ## Features
 
 ### Backends & Authentication
@@ -95,3 +100,6 @@ src/
 
 * **Config:** `~/Library/Application Support/promptbuilder/config.json` (macOS) / `%APPDATA%\promptbuilder\config.json` (Windows) / `~/.config/promptbuilder/config.json` (Linux)
 * **API Keys:** Stored securely under service `promptbuilder-api-keys` in macOS Keychain, Windows Credential Manager, or Linux Secret Service.
+
+## LLM Use
+In the interest of full disclosure: Google Gemini was used heavily in the creation of  PromptBuilder. Normally there is a lot more human oversight, but this was a weekend experiment; so very little of the code has been hand reviewed at this point. This may change in the future, in which case this message will be revised.
