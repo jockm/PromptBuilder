@@ -913,7 +913,7 @@ impl TuiState {
 
         let header = Line::from(vec![
             Span::styled(
-                " PromptBuilder ",
+                format!(" PromptBuilder v{} ", env!("CARGO_PKG_VERSION")),
                 Style::default()
                     .fg(Color::Black)
                     .bg(Color::Cyan)

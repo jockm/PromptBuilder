@@ -1,5 +1,6 @@
 use std::sync::OnceLock;
 
+#[cfg(feature = "gui")]
 use eframe::egui;
 use syntect::easy::HighlightLines;
 use syntect::highlighting::{FontStyle, ThemeSet};
@@ -42,6 +43,7 @@ fn normalize_token(lang: &str) -> &str {
 
 /// Highlight `code` using syntect if `lang` matches a known syntax.
 /// Returns `None` for unrecognized languages so the caller falls back to plain monospace.
+#[cfg(feature = "gui")]
 pub fn highlight_code(code: &str, lang: &str, dark_mode: bool) -> Option<egui::text::LayoutJob> {
     let ss = syntax_set();
     let token = normalize_token(lang);
@@ -101,6 +103,7 @@ pub fn highlight_code(code: &str, lang: &str, dark_mode: bool) -> Option<egui::t
 
 /// Highlight `code` using syntect into ratatui `Line`s (for TUI mode).
 /// Returns `None` for unrecognized languages so the caller falls back to plain text.
+#[cfg(feature = "tui")]
 pub fn highlight_code_ratatui(
     code: &str,
     lang: &str,

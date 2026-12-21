@@ -1,3 +1,4 @@
+#![cfg_attr(not(feature = "gui"), allow(dead_code))]
 use crate::secrets;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;

@@ -1,8 +1,11 @@
+#[cfg(feature = "gui")]
 use eframe::egui;
+#[cfg(feature = "gui")]
 use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 
 /// Render Markdown in egui, keeping XML directive blocks (<edit>, <write>, <file>, <list>)
 /// in clean monospace frames so code patches are never mangled.
+#[cfg(feature = "gui")]
 pub fn render_markdown(
     ui: &mut egui::Ui,
     text: &str,
@@ -214,6 +217,7 @@ pub(crate) fn preprocess_inline_math(input: &str) -> String {
     out
 }
 
+#[cfg(feature = "gui")]
 fn render_math_frame(ui: &mut egui::Ui, raw_expr: &str) {
     let pretty = prettify_tex(raw_expr);
     let visuals = ui.visuals();
@@ -477,6 +481,7 @@ pub(crate) fn prettify_tex(expr: &str) -> String {
     convert_scripts(&s)
 }
 
+#[cfg(feature = "gui")]
 fn render_code_frame(
     ui: &mut egui::Ui,
     code: &str,
@@ -519,6 +524,7 @@ fn render_code_frame(
     ui.add_space(4.0);
 }
 
+#[cfg(feature = "gui")]
 fn render_directive_frame(ui: &mut egui::Ui, xml: &str, syntax_highlight: bool) {
     let Some(first_end) = xml.find('>') else {
         render_code_frame(ui, xml, Some("xml"), Some("xml"), syntax_highlight);
@@ -569,6 +575,7 @@ fn render_directive_frame(ui: &mut egui::Ui, xml: &str, syntax_highlight: bool) 
     }
 }
 
+#[cfg(feature = "gui")]
 #[derive(Clone, Default)]
 struct InlineStyle {
     bold: bool,
@@ -578,6 +585,7 @@ struct InlineStyle {
     in_link: bool,
 }
 
+#[cfg(feature = "gui")]
 impl InlineStyle {
     fn text_format(&self, ui: &egui::Ui, is_code: bool) -> egui::TextFormat {
         let visuals = ui.visuals();
@@ -635,6 +643,7 @@ impl InlineStyle {
     }
 }
 
+#[cfg(feature = "gui")]
 fn render_md_chunk(ui: &mut egui::Ui, md: &str, chunk_idx: usize, syntax_highlight: bool) {
     let mut opts = Options::empty();
     opts.insert(Options::ENABLE_TABLES);
@@ -886,6 +895,7 @@ fn render_md_chunk(ui: &mut egui::Ui, md: &str, chunk_idx: usize, syntax_highlig
     flush_job(ui, &mut job, list_stack.len(), in_blockquote, 0.0);
 }
 
+#[cfg(feature = "gui")]
 fn render_table(
     ui: &mut egui::Ui,
     id_salt: impl std::hash::Hash,

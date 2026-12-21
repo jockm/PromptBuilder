@@ -1,3 +1,4 @@
+#![cfg_attr(not(feature = "gui"), allow(dead_code))]
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 

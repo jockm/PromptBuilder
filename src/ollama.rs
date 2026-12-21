@@ -1,3 +1,4 @@
+#![cfg_attr(not(feature = "gui"), allow(dead_code))]
 use crate::config::{BackendKind, ModelOptions};
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};

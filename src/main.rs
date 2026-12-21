@@ -1,3 +1,4 @@
+#[cfg(feature = "gui")]
 mod app;
 mod config;
 mod core;
@@ -8,43 +9,63 @@ mod markdown;
 mod ollama;
 mod runner;
 mod secrets;
+#[cfg(feature = "gui")]
 mod theme;
 mod tree;
+#[cfg(feature = "tui")]
 mod tui;
 
+#[cfg(feature = "gui")]
 use eframe::egui;
 
 pub const APP_VERSION: &str = "0.3";
 
-fn main() -> eframe::Result<()> {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = parse_cli_args();
-    if cli.tui {
-        if let Err(e) = tui::run(cli.dir) {
-            eprintln!("TUI error: {e}");
+    let use_tui = cli.tui || !cfg!(feature = "gui");
+    if use_tui {
+        #[cfg(feature = "tui")]
+        {
+            if let Err(e) = tui::run(cli.dir) {
+                eprintln!("TUI error: {e}");
+                std::process::exit(1);
+            }
+            return Ok(());
+        }
+        #[cfg(not(feature = "tui"))]
+        {
+            eprintln!("Error: PromptBuilder was compiled without the `tui` feature.");
             std::process::exit(1);
         }
+    }
+    #[cfg(feature = "gui")]
+    {
+        let initial_dir = cli.dir;
+
+        let options = eframe::NativeOptions {
+            viewport: egui::ViewportBuilder::default()
+                .with_inner_size([1340.0, 880.0])
+                .with_min_inner_size([880.0, 560.0]),
+            ..Default::default()
+        };
+
+        eframe::run_native(
+            &format!("PromptBuilder {APP_VERSION}"),
+            options,
+            Box::new(move |_cc| Ok(Box::new({
+                    let mut app = app::PromptBuilderApp::new();
+                    if let Some(dir) = initial_dir.clone() {
+                        app.set_initial_dir(dir);
+                    }
+                    app
+                }))),
+        )?;
         return Ok(());
     }
-    let initial_dir = cli.dir;
-
-    let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1340.0, 880.0])
-            .with_min_inner_size([880.0, 560.0]),
-        ..Default::default()
-    };
-
-    eframe::run_native(
-        &format!("PromptBuilder {APP_VERSION}"),
-        options,
-        Box::new(move |_cc| Ok(Box::new({
-                let mut app = app::PromptBuilderApp::new();
-                if let Some(dir) = initial_dir.clone() {
-                    app.set_initial_dir(dir);
-                }
-                app
-            }))),
-    )
+    #[cfg(not(feature = "gui"))]
+    {
+        unreachable!();
+    }
 }
 
 struct CliArgs {
